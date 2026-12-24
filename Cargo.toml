@@ -1,8 +1,8 @@
 [package]
 name = "claude-usage"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Claude Code token usage by model, in a tiny native Linux window"
+description = "Claude Code and Codex token usage by model, in a tiny native Linux window"
 license = "MIT"
 repository = "https://github.com/YOLOW92/claude-usage"
 publish = false

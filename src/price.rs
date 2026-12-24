@@ -1,7 +1,9 @@
-//! 价格表：platform.claude.com/docs/en/about-claude/pricing，2026-12-24 核对。单位：美元 / 百万 token。
+//! 价格表，单位：美元 / 百万 token，2026-12-24 核对。
+//! Claude：platform.claude.com/docs/en/about-claude/pricing。
+//! GPT：developers.openai.com/api/docs/pricing 的 Standard 档；已下架的型号照各自的型号页。
 
 pub const AS_OF: &str = "2026-12-24";
-pub const LONG: u8 = 1; // 提示超过 10 万 token（只有 Haiku 5.5 分档）
+pub const LONG: u8 = 1; // 提示超过分档线（见 tier）
 pub const FAST: u8 = 2; // 快速模式
 pub const US: u8 = 4; // 限定美国推理
 
@@ -15,6 +17,12 @@ pub struct Price {
 
 /// `us.anthropic.claude-opus-5-6-20261201-v1:0` → `opus-5-6`。相同即视为同一型号。
 pub fn core(model: &str) -> &str {
+    if let Some(m) = model.strip_prefix(crate::codex::PREFIX) {
+        // 去掉末尾的日期：gpt-5-codex-2025-09-15
+        let b = m.as_bytes();
+        let dated = b.len() > 11 && b[b.len() - 11..].iter().enumerate().all(|(i, c)| if matches!(i, 0 | 5 | 8) { *c == b'-' } else { c.is_ascii_digit() });
+        return if dated { &m[..m.len() - 11] } else { m };
+    }
     let m = model.rsplit(['/', '.']).next().unwrap_or(model);
     let m = m.strip_prefix("claude-").unwrap_or(m);
     let m = m.split(['[', '@']).next().unwrap_or(m);
@@ -31,9 +39,17 @@ pub fn core(model: &str) -> &str {
 }
 
 pub const FAMILIES: [&str; 5] = ["opus", "sonnet", "haiku", "fable", "mythos"];
+/// GPT 的系列接在"其他"（5）后面：6–9，再往后 10 是别的 GPT
+const GPT: [&str; 4] = ["astra", "sol", "terra", "luna"];
 
-/// 系列（FAMILIES 的下标，其他名字是 5）和版本号，版本号可以直接比大小
+/// 系列（FAMILIES 的下标，其他名字是 5，GPT 是 6–10）和版本号，版本号可以直接比大小
 pub fn version(core: &str) -> (u8, [u16; 3]) {
+    if let Some(rest) = core.strip_prefix("gpt-") {
+        let (num, kind) = rest.split_once('-').unwrap_or((rest, ""));
+        let mut v = [0; 3];
+        v.iter_mut().zip(num.split('.')).for_each(|(a, n)| *a = n.parse().unwrap_or(0));
+        return (6 + GPT.iter().position(|g| *g == kind).unwrap_or(GPT.len()) as u8, v);
+    }
     let mut it = core.split('-');
     let fam = it.next().unwrap_or("");
     let mut v = [0; 3];
@@ -46,7 +62,15 @@ pub fn version(core: &str) -> (u8, [u16; 3]) {
 /// `claude-opus-5-6` → `Opus 5.6`
 pub fn display(model: &str) -> String {
     let c = core(model);
+    let (gpt, c) = c.strip_prefix("gpt-").map_or(("", c), |r| ("GPT-", r));
     let mut it = c.split('-');
+    if !gpt.is_empty() || model.starts_with(crate::codex::PREFIX) && !c.starts_with(['o', '0']) {
+        // gpt-6.2-sol → GPT-6.2 Sol
+        let up = |s: &str| s.chars().take(1).flat_map(char::to_uppercase).chain(s.chars().skip(1)).collect::<String>();
+        return gpt.to_string() + &it.filter(|p| *p != "latest").map(up).collect::<Vec<_>>().join(" ");
+    } else if model.starts_with(crate::codex::PREFIX) {
+        return c.to_string(); // o3、o4-mini 本来就小写
+    }
     let fam = it.next().unwrap_or("");
     let rest: Vec<&str> = it.collect();
     let mut name: String = fam.chars().take(1).flat_map(|c| c.to_uppercase()).collect();
@@ -70,7 +94,49 @@ pub fn prices(model: &str) -> [Option<Price>; 8] {
     std::array::from_fn(|f| b.map(|p| p.with(c, f as u8)))
 }
 
+/// OpenAI 的标价：输入、输出、缓存读；5.6 起写缓存另外收费（30 分钟 1.25 倍、12 小时 2.5 倍）
+fn openai(core: &str) -> Option<Price> {
+    let (i, o, cr, writes, exact) = match core {
+        "gpt-6.3-astra" | "gpt-6.2-astra" => (8.0, 40.0, 0.40, true, true),
+        "gpt-6.2-sol" | "gpt-6.1-sol" => (2.0, 10.0, 0.10, true, true),
+        "gpt-6.1-terra" => (1.0, 5.0, 0.05, true, true),
+        "gpt-6-astra" => (10.0, 50.0, 1.0, true, true),
+        "gpt-6-sol" => (2.0, 10.0, 0.20, true, true),
+        "gpt-6-luna" => (0.10, 0.50, 0.01, true, true),
+        "gpt-5.6-sol" => (5.0, 30.0, 0.50, true, true),
+        "gpt-5.6-terra" => (2.0, 12.0, 0.20, true, true),
+        "gpt-5.6-luna" => (0.20, 1.20, 0.02, true, true),
+        "gpt-5.5" => (5.0, 30.0, 0.50, false, true),
+        "gpt-5.4" => (2.5, 15.0, 0.25, false, true),
+        // Pro 没有缓存折扣，缓存读按输入价
+        "gpt-5.5-pro" | "gpt-5.4-pro" => (30.0, 180.0, 30.0, false, true),
+        "gpt-5.2-pro" => (21.0, 168.0, 21.0, false, true),
+        "gpt-5.4-mini" => (0.75, 4.50, 0.075, false, true),
+        "gpt-5.4-nano" => (0.20, 1.25, 0.02, false, true),
+        "gpt-5.3-codex" | "gpt-5.2-codex" | "gpt-5.2" => (1.75, 14.0, 0.175, false, true),
+        "gpt-5.1-codex-max" | "gpt-5.1-codex" | "gpt-5.1" | "gpt-5-codex" | "gpt-5" => (1.25, 10.0, 0.125, false, true),
+        "gpt-5.1-codex-mini" | "gpt-5-mini" => (0.25, 2.0, 0.025, false, true),
+        "gpt-5-nano" => (0.05, 0.40, 0.005, false, true),
+        "o3" => (2.0, 8.0, 0.50, false, true),
+        "o4-mini" => (1.10, 4.40, 0.275, false, true),
+        "codex-mini-latest" => (1.50, 6.0, 0.375, false, true),
+        _ => match version(core).0 {
+            6 => (8.0, 40.0, 0.40, true, false),
+            7 => (2.0, 10.0, 0.10, true, false),
+            8 => (1.0, 5.0, 0.05, true, false),
+            9 => (0.10, 0.50, 0.01, true, false),
+            10 => (1.75, 14.0, 0.175, false, false),
+            _ => return None,
+        },
+    };
+    let w = if writes { i } else { 0.0 };
+    Some(Price { per_m: [i, o, w * 1.25, w * 2.5, cr], exact })
+}
+
 fn base(core: &str) -> Option<Price> {
+    if let Some(p) = openai(core) {
+        return Some(p);
+    }
     let (i, o, cr, exact) = match core {
         "fable-5-2" | "mythos-5-2" => (8.0, 40.0, 0.20, true),
         "fable-5-1" | "mythos-5-1" => (10.0, 50.0, 0.25, true),
@@ -126,9 +192,15 @@ pub fn unit(v: f64) -> String {
     s
 }
 
-/// 提示越长单价越高的型号，表里写的是起价
-pub fn tiered(name: &str) -> bool {
-    name == "Haiku 5.5"
+/// 提示超过这么多 token 就换一档更贵的单价；参数是显示名，表里写的是起价
+pub fn tier(name: &str) -> Option<u64> {
+    if name == "Haiku 5.5" {
+        return Some(100_000);
+    }
+    let (num, kind) = name.strip_prefix("GPT-").map(|r| r.split_once(' ').unwrap_or((r, "")))?;
+    let (a, b) = num.split_once('.').unwrap_or((num, "0"));
+    let new = (a.parse().ok()?, b.parse().ok()?) >= (5u32, 4u32);
+    (new && matches!(kind, "" | "Pro" | "Astra" | "Sol" | "Terra" | "Luna")).then_some(272_000)
 }
 
 impl Price {
@@ -144,7 +216,12 @@ impl Price {
         if flags & US != 0 {
             k *= 1.1;
         }
-        Price { per_m: self.per_m.map(|v| v * k), exact }
+        let mut per_m = self.per_m.map(|v| v * k);
+        if flags & LONG != 0 && tier(&display(&[crate::codex::PREFIX, core].concat())).is_some() && core.starts_with("gpt-") {
+            // 超过 27.2 万：输入和缓存 2 倍，输出 1.5 倍
+            per_m.iter_mut().zip([2.0, 1.5, 2.0, 2.0, 2.0]).for_each(|(p, x)| *p *= x);
+        }
+        Price { per_m, exact }
     }
     pub fn cost(&self, t: &[u64; 5]) -> f64 {
         self.per_m.iter().zip(t).map(|(p, &n)| p * n as f64 / 1e6).sum()
@@ -166,8 +243,21 @@ mod tests {
         assert_eq!(display("claude-sonnet-5"), "Sonnet 5");
         assert_eq!(core("us.anthropic.claude-opus-4-5-20251101-v1:0"), "opus-4-5");
         assert_eq!((core("claude-opus-4-5@20251101"), core("claude-opus-5-6[1m]")), ("opus-4-5", "opus-5-6"));
-        assert_eq!((version("opus-5-6"), version("gpt-7")), ((0, [5, 6, 0]), (5, [7, 0, 0])));
+        assert_eq!((version("opus-5-6"), version("zeta-7")), ((0, [5, 6, 0]), (5, [7, 0, 0])));
         assert!(version("opus-5-6") > version("opus-5") && version("opus-5") > version("opus-4-8"));
+    }
+
+    #[test]
+    fn gpt() {
+        let names = ["gpt-6.2-sol", "gpt-5.3-codex", "gpt-5-codex-2025-09-15", "gpt-5.5", "o4-mini", "codex-mini-latest", "qwen3-coder"].map(|m| display(&format!("codex/{m}")));
+        assert_eq!(names, ["GPT-6.2 Sol", "GPT-5.3 Codex", "GPT-5 Codex", "GPT-5.5", "o4-mini", "Codex Mini", "Qwen3 Coder"]);
+        assert_eq!([version("gpt-6.2-sol"), version("gpt-6.3-astra"), version("gpt-5.3-codex")], [(7, [6, 2, 0]), (6, [6, 3, 0]), (10, [5, 3, 0])]);
+        // 官方表：GPT-6.2 Sol 输入 2、输出 10、写 2.5/5、缓存读 0.1；超过 27.2 万是 4、15、—、—、0.2
+        let p = |m, f| price(m, f).unwrap();
+        assert_eq!((p("codex/gpt-6.2-sol", 0).per_m, p("codex/gpt-6.2-sol", 0).exact), ([2.0, 10.0, 2.5, 5.0, 0.1], true));
+        assert_eq!(p("codex/gpt-6.2-sol", LONG).per_m, [4.0, 15.0, 5.0, 10.0, 0.2]);
+        assert_eq!(p("codex/gpt-5.5", 0).per_m, [5.0, 30.0, 0.0, 0.0, 0.5]);
+        assert!(!p("codex/gpt-7-sol", 0).exact && price("codex/qwen3-coder", 0).is_none());
     }
 
     #[test]
@@ -210,7 +300,8 @@ mod tests {
     fn unit_prices() {
         let all = [4.0, 0.2, 2.5, 0.125, 0.01].map(unit);
         assert_eq!(all, ["$4", "$0.20", "$2.50", "$0.125", "$0.01"]);
-        assert!(tiered(&display("claude-haiku-5-5")));
+        assert_eq!(tier(&display("claude-haiku-5-5")), Some(100_000));
+        assert_eq!(["GPT-6.2 Sol", "GPT-5.5", "GPT-5.3 Codex", "GPT-5.4 Mini", "Opus 5.6"].map(|n| tier(n).is_some()), [true, true, false, false, false]);
         assert_eq!([0.0, 10.0, 0.0625].map(unit), ["$0", "$10", "$0.0625"]);
     }
 
@@ -236,6 +327,6 @@ mod tests {
     #[test]
     fn unknown_uses_family() {
         assert!(!price("claude-opus-6", 0).unwrap().exact);
-        assert!(price("gpt-x", 0).is_none());
+        assert!(price("zeta-x", 0).is_none());
     }
 }

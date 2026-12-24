@@ -1,7 +1,9 @@
 mod charts;
+mod codex;
 mod fx;
 mod gfx;
 mod json;
+mod lang;
 mod price;
 mod scan;
 mod seen;
@@ -37,6 +39,13 @@ pub fn db_path() -> PathBuf {
     d.join("usage.db")
 }
 
+/// 目录缓存各用各的：usage.dirs、usage-codex.dirs、usage-codex-old.dirs
+fn sources(db: &Path) -> [scan::Source; 3] {
+    let [now, old] = codex::roots(&home());
+    [(root(), "usage.dirs", false), (now, "usage-codex.dirs", true), (old, "usage-codex-old.dirs", true)]
+        .map(|(root, cache, codex)| scan::Source { root, cache: db.with_file_name(cache), codex })
+}
+
 /// 提前读好的存档，和读之前文件的修改时间
 pub struct Saved {
     pub db: Db,
@@ -63,7 +72,7 @@ pub fn refresh(saved: Option<Saved>) -> Result<Db, String> {
         _ => Db::load(&path)?,
     };
     let now = now();
-    if lock.is_some() && scan::update(&root(), &path.with_extension("dirs"), &mut db, now)? {
+    if lock.is_some() && scan::update_all(&sources(&path), &mut db, now)? {
         db.save(&path, now, view::utc_offset())?;
     }
     db.files = Default::default();
@@ -92,16 +101,17 @@ fn print_text() -> Result<(), String> {
 }
 
 fn main() {
+    lang::init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let r = match args.first().map(String::as_str) {
         None => {
-                        ui::run();
+            ui::run();
             Ok(())
         }
         Some("--text") => print_text(),
-                Some("--bench") => ui::bench(&args[1..]),
-                Some("--png") if args.len() >= 2 => ui::png(&args[1..]),
-        _ => Err("用法：claude-usage [--text]".into()),
+        Some("--bench") => ui::bench(&args[1..]),
+        Some("--png") if args.len() >= 2 => ui::png(&args[1..]),
+        _ => Err(lang::tr("用法：claude-usage [--text]", "Usage: claude-usage [--text]").into()),
     };
     if let Err(e) = r {
         eprintln!("{e}");

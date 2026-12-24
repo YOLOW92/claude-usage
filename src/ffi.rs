@@ -30,6 +30,8 @@ extern "C" {
     pub fn gtk_container_foreach(b: P, f: unsafe extern "C" fn(P, P), data: P);
     pub fn gtk_widget_destroy(w: P);
     pub fn gtk_button_new() -> P;
+    pub fn gtk_button_new_with_label(s: *const c_char) -> P;
+    pub fn gtk_button_set_label(b: P, s: *const c_char);
     pub fn gtk_separator_new(vertical: c_int) -> P;
     pub fn gtk_widget_set_can_focus(w: P, v: c_int);
     pub fn gtk_widget_set_valign(w: P, v: c_int);

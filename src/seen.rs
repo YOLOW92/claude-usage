@@ -146,7 +146,7 @@ impl Table {
 
     fn load(&self, path: &Path, i: usize) -> Result<Vec<u8>, String> {
         let len = BLOCK.min(self.n * self.size - i * BLOCK);
-        read(path, self.at + i * BLOCK, len, self.index[i].1).ok_or_else(|| format!("存档损坏：{}", path.display()))
+        read(path, self.at + i * BLOCK, len, self.index[i].1).ok_or_else(|| crate::trf!("存档损坏：{}", "History file is damaged: {}", path.display()))
     }
 
     fn find(&mut self, path: &Path, key: u64) -> Result<Option<&[u8]>, String> {
@@ -285,7 +285,7 @@ impl Base {
 }
 
 pub fn unwritable(e: io::Error) -> String {
-    format!("存档写不进去：{e}")
+    crate::trf!("存档写不进去：{}", "Cannot write the history file: {}", e)
 }
 
 /// 删掉 usage.db 和 usage.bak 都不再引用的 base。先让改名落盘；删不掉也不要紧，下次再删。

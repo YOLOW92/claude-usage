@@ -1,5 +1,6 @@
 //! 把每小时的统计数字汇总成界面要画的东西。这里不碰图形库，方便测试。
 
+use crate::lang::{en, tr};
 use crate::price;
 use crate::scan::{civil, days_from_civil};
 use crate::store::{Db, Tokens};
@@ -107,7 +108,29 @@ pub fn weekday(day: i64) -> usize {
     (day + 3).rem_euclid(7) as usize
 }
 pub fn week_name(i: usize) -> &'static str {
-    WEEK[i]
+    if en() { ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][i] } else { WEEK[i] }
+}
+pub fn month_name(m: i64) -> String {
+    let names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    if en() { names[(m - 1) as usize % 12].into() } else { format!("{m} 月") }
+}
+
+/// 只看哪个工具的
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum Tool {
+    #[default]
+    All,
+    Claude,
+    Codex,
+}
+impl Tool {
+    fn has(self, model: &str) -> bool {
+        self == Tool::All || model.starts_with(crate::codex::PREFIX) == (self == Tool::Codex)
+    }
+}
+/// 两种工具都有记录才需要切换
+pub fn both(db: &Db) -> bool {
+    [Tool::Claude, Tool::Codex].iter().all(|t| db.models.iter().any(|m| t.has(m)))
 }
 fn monday(d: i64) -> i64 {
     d - weekday(d) as i64
@@ -171,7 +194,7 @@ fn label(grain: u8, from: i64, to: i64, this_year: i64) -> (String, String) {
         day(&mut long, from, true);
         if grain == 1 {
             long.push(' ');
-            long.push_str(WEEK[weekday(from)]);
+            long.push_str(week_name(weekday(from)));
         } else {
             long.push_str(" – ");
             day(&mut long, to, true);
@@ -180,14 +203,16 @@ fn label(grain: u8, from: i64, to: i64, this_year: i64) -> (String, String) {
     }
     let (y, m, _) = civil(from);
     match grain {
-        3 => (format!("{y}/{m}"), format!("{y} 年 {m} 月")),
-        4 => (format!("{y} Q{}", (m + 2) / 3), format!("{y} 年第 {} 季度", (m + 2) / 3)),
-        _ => (y.to_string(), format!("{y} 年")),
+        3 => (format!("{y}/{m}"), if en() { format!("{} {y}", month_name(m)) } else { format!("{y} 年 {m} 月") }),
+        4 => (format!("{y} Q{}", (m + 2) / 3), if en() { format!("Q{} {y}", (m + 2) / 3) } else { format!("{y} 年第 {} 季度", (m + 2) / 3) }),
+        _ => (y.to_string(), if en() { y.to_string() } else { format!("{y} 年") }),
     }
 }
 
 /// 存档里出现过的型号；写法不同但显示名相同的算一个
 struct Model<'a> {
+    /// 存档里的原名，显示名从它来
+    raw: &'a str,
     core: &'a str,
     fam: u8,
     ver: [u16; 3],
@@ -205,7 +230,7 @@ fn models(db: &Db) -> (Vec<Model<'_>>, Vec<usize>) {
         let core = price::core(m);
         out.iter().position(|o| o.core == core).unwrap_or_else(|| {
             let (fam, ver) = price::version(core);
-            out.push(Model { core, fam, ver });
+            out.push(Model { raw: m, core, fam, ver });
             out.len() - 1
         })
     });
@@ -213,7 +238,14 @@ fn models(db: &Db) -> (Vec<Model<'_>>, Vec<usize>) {
     (out, of)
 }
 
+#[cfg(test)]
 pub fn build(db: &Db, range: Range, now: i64, off: i64) -> View {
+    build_for(db, Tool::All, range, now, off)
+}
+
+pub fn build_for(db: &Db, tool: Tool, range: Range, now: i64, off: i64) -> View {
+    let keep: Vec<bool> = db.models.iter().map(|m| tool.has(m)).collect();
+    let rows = || db.rows.iter().filter(|(k, _)| keep[k.model as usize]);
     // 时区差不是整小时的地方，一小时的数据归到它开始时所在的本地小时
     let off_h = off.div_euclid(3600);
     let now_h = (now + off).div_euclid(3600);
@@ -230,7 +262,7 @@ pub fn build(db: &Db, range: Range, now: i64, off: i64) -> View {
     let mut sums: Vec<Tokens> = vec![[0; 5]; db.models.len() * 16];
     let mut first_h = now_h;
     let hours = hours_of(start, end);
-    for (k, tk) in &db.rows {
+    for (k, tk) in rows() {
         let h = k.hour as i64 + off_h;
         first_h = first_h.min(h);
         if hours.contains(&h) {
@@ -258,7 +290,7 @@ pub fn build(db: &Db, range: Range, now: i64, off: i64) -> View {
         let (rate, m) = (&rates[i / 16], model_of[i / 16]);
         let s = found[m].get_or_insert_with(|| Series {
             slot: 0,
-            name: price::display(models[m].core),
+            name: price::display(models[m].raw),
             t: [0; 5],
             val: Val::default(),
             usd: [0.0; 5],
@@ -289,7 +321,7 @@ pub fn build(db: &Db, range: Range, now: i64, off: i64) -> View {
     let mut series: Vec<Series> = found.into_iter().map(|(_, s)| s).collect();
     if n > shown {
         let rest = series.split_off(shown);
-        let mut o = Series { slot: 0, name: format!("其他 {} 个", rest.len()), t: [0; 5], val: Val::default(), usd: [0.0; 5], exact: true, price: None, tint: (255, 0) };
+        let mut o = Series { slot: 0, name: crate::trf!("其他 {} 个", "{} others", rest.len()), t: [0; 5], val: Val::default(), usd: [0.0; 5], exact: true, price: None, tint: (255, 0) };
         for s in rest {
             o.val.add(s.val);
             o.exact &= s.exact;
@@ -321,12 +353,12 @@ pub fn build(db: &Db, range: Range, now: i64, off: i64) -> View {
         _ => (start - len) * 24..((end + 1) * 24).min(now_h + 1) - len * 24,
     };
     let prev_label = match range {
-        Range::Today => "比昨天同时段",
-        Range::Days(7) => "比前 7 天",
-        Range::Days(30) => "比前 30 天",
-        Range::Days(90) => "比前 90 天",
-        Range::Days(365) => "比前 365 天",
-        _ => "比前一段",
+        Range::Today => tr("比昨天同时段", "vs same time yesterday"),
+        Range::Days(7) => tr("比前 7 天", "vs previous 7 days"),
+        Range::Days(30) => tr("比前 30 天", "vs previous 30 days"),
+        Range::Days(90) => tr("比前 90 天", "vs previous 90 days"),
+        Range::Days(365) => tr("比前 365 天", "vs previous 365 days"),
+        _ => tr("比前一段", "vs previous period"),
     };
 
     // 第二遍：按天 × slot 累加；每行有 n + 1 格
@@ -350,7 +382,7 @@ pub fn build(db: &Db, range: Range, now: i64, off: i64) -> View {
     let hours = hours_of(start, end);
     let grid_hours = hours_of(cal.0, cal.1);
     let needed = if range == Range::All { grid_hours.clone() } else { grid_hours.start.min(prev_hours.start)..grid_hours.end };
-    for (k, tk) in &db.rows {
+    for (k, tk) in rows() {
         let h = k.hour as i64 + off_h;
         if !needed.contains(&h) {
             continue;
@@ -404,9 +436,9 @@ pub fn build(db: &Db, range: Range, now: i64, off: i64) -> View {
     let mut buckets = Vec::new();
     let mut unit = 0;
     if hourly {
-        let day = if start == today { "今天".to_string() } else { label(1, start, start, this_year).1 };
+        let day = if start == today { tr("今天", "Today").to_string() } else { label(1, start, start, this_year).1 };
         for (h, row) in by_hour.chunks_exact(w).enumerate() {
-            buckets.push(bucket(row, (format!("{h}时"), format!("{day} {h}:00–{}:00", h + 1)), start, start));
+            buckets.push(bucket(row, (if en() { h.to_string() } else { format!("{h}时") }, format!("{day} {h}:00–{}:00", h + 1)), start, start));
         }
     } else {
         unit = grain(start, end);
@@ -432,7 +464,7 @@ pub fn build(db: &Db, range: Range, now: i64, off: i64) -> View {
         series,
         order,
         buckets,
-        unit: ["每小时", "每天", "每周", "每月", "每季", "每年"][unit as usize],
+        unit: if en() { ["Hourly", "Daily", "Weekly", "Monthly", "Quarterly", "Yearly"] } else { ["每小时", "每天", "每周", "每月", "每季", "每年"] }[unit as usize],
         total,
         t,
         prev: (prev.tok > 0 && first_day * 24 <= prev_hours.start).then_some((prev, prev_label)),
@@ -460,6 +492,13 @@ pub fn tok(n: f64) -> String {
     };
     if n < 9999.5 {
         price::digits(&mut s, n, 0, true);
+    } else if en() {
+        match n {
+            _ if n < 9.9995e5 => f(n / 1e3, "K"),
+            _ if n < 9.9995e8 => f(n / 1e6, "M"),
+            _ if n < 9.9995e11 => f(n / 1e9, "B"),
+            _ => f(n / 1e12, "T"),
+        }
     } else if n < 9.9995e7 {
         f(n / 1e4, " 万");
     } else if n < 9.9995e11 {
@@ -486,7 +525,9 @@ pub fn axis(v: f64, money: bool) -> String {
     if money {
         return if v < 1000.0 { price::unit(v) } else { usd(v) };
     }
-    let (n, u) = if v >= 1e8 { (v / 1e8, " 亿") } else if v >= 1e4 { (v / 1e4, " 万") } else { (v, "") };
+    let (n, u) = if en() {
+        if v >= 1e12 { (v / 1e12, "T") } else if v >= 1e9 { (v / 1e9, "B") } else if v >= 1e6 { (v / 1e6, "M") } else if v >= 1e4 { (v / 1e3, "K") } else { (v, "") }
+    } else if v >= 1e8 { (v / 1e8, " 亿") } else if v >= 1e4 { (v / 1e4, " 万") } else { (v, "") };
     let mut s = String::with_capacity(16);
     price::digits(&mut s, n, 2, false);
     s.truncate(s.trim_end_matches('0').trim_end_matches('.').len());
@@ -692,6 +733,19 @@ mod tests {
     }
 
     #[test]
+    fn codex_and_claude_split() {
+        let t = at(2026, 12, 24, 10);
+        let d = db(&[(t, "claude-opus-5-6", 1), (t, "codex/gpt-6.3-astra", 10), (t, "codex/gpt-6.2-sol", 100)]);
+        let look = |tool| {
+            let v = build_for(&d, tool, Range::Today, t, JST);
+            (v.total.tok, v.order.iter().map(|&i| v.series[i].name.clone()).collect::<Vec<_>>().join(","))
+        };
+        assert!(both(&d) && !both(&db(&[(t, "claude-opus-5-6", 1)])));
+        assert_eq!(look(Tool::All), (111, "Opus 5.6,GPT-6.3 Astra,GPT-6.2 Sol".into()));
+        assert_eq!((look(Tool::Claude).0, look(Tool::Codex).0), (1, 110));
+    }
+
+    #[test]
     fn order_and_tints() {
         let t = at(2026, 12, 24, 1);
         let old = at(2026, 1, 5, 1);
@@ -700,7 +754,7 @@ mod tests {
             (t, "claude-sonnet-5-6", 8000),
             (t, "claude-opus-5-6", 5000),
             (t, "claude-opus-5", 100),
-            (t, "gpt-7", 7),
+            (t, "zeta-7", 7),
             (old, "claude-opus-4-8", 1),
             (old, "claude-opus-4-1", 1_000_000),
         ]);
@@ -713,14 +767,14 @@ mod tests {
             (v.series.iter().map(|s| (s.name.clone(), s.tint)).collect::<std::collections::HashMap<_, _>>(), v.order.iter().map(|&i| name(i)).collect::<Vec<_>>(), v)
         };
         let (tints, order, v) = look(Range::Today);
-        assert_eq!(order, ["Opus 5.6", "Opus 5.5", "Opus 5", "Sonnet 5.6", "Gpt 7"]);
-        assert_eq!(v.series.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Opus 5.5", "Opus 5.6", "Sonnet 5.6", "Opus 5", "Gpt 7"]);
+        assert_eq!(order, ["Opus 5.6", "Opus 5.5", "Opus 5", "Sonnet 5.6", "Zeta 7"]);
+        assert_eq!(v.series.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Opus 5.5", "Opus 5.6", "Sonnet 5.6", "Opus 5", "Zeta 7"]);
         assert_eq!((v.series[1].val.tok, v.series[4].exact, v.series[4].val.usd), (5001, false, 0.0));
         // 换个范围，次序变了，颜色不变；不在范围里的型号也占名次
         let (all, _, v) = look(Range::All);
         assert_eq!(v.series[0].name, "Opus 4.1");
         assert!(tints.iter().all(|(k, c)| all[k] == *c));
-        assert_eq!(["Opus 5.6", "Opus 5.5", "Opus 5", "Opus 4.8", "Opus 4.1", "Gpt 7"].map(|n| all[n]), [(0, 0), (0, 1), (0, 2), (0, 3), (0, 4), (5, 0)]);
+        assert_eq!(["Opus 5.6", "Opus 5.5", "Opus 5", "Opus 4.8", "Opus 4.1", "Zeta 7"].map(|n| all[n]), [(0, 0), (0, 1), (0, 2), (0, 3), (0, 4), (5, 0)]);
         // 日历上那天最贵的型号不在所选范围里
         let v = build(&d, Range::Today, t, JST);
         let day = |x: i64| v.days.iter().find(|d| d.day == (x + JST) / 86_400).unwrap();

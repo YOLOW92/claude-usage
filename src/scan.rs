@@ -10,7 +10,7 @@ use std::fs::{self, File};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 
@@ -39,6 +39,11 @@ const PAGE: usize = 4096;
 const DIRECT_FROM: u64 = 1 << 30;
 const O_DIRECT: c_int = if cfg!(any(target_arch = "arm", target_arch = "aarch64")) { 0o200000 } else { 0o40000 };
 
+/// 去重编号：高 48 位哈希，低 16 位是日期
+pub fn event_id(parts: &[&[u8]], hour: u32) -> u64 {
+    fnv(parts) & !0xffff | (hour / 24) as u64 & 0xffff
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Event<'a> {
     pub id: u64,
@@ -49,7 +54,7 @@ pub struct Event<'a> {
 }
 
 /// `2026-12-24T10:23:39.210Z` → 1970 年起的小时数
-fn hour_of(ts: &[u8]) -> Option<u32> {
+pub fn hour_of(ts: &[u8]) -> Option<u32> {
     if ts.len() < 14 || ts[4] != b'-' || ts[7] != b'-' || ts[10] != b'T' {
         return None;
     }
@@ -147,9 +152,8 @@ pub fn parse_line(line: &[u8]) -> Option<Event<'_>> {
         return None;
     }
     let hour = hour_of(ts)?;
-    let h = if mid.is_empty() { fnv(&[b"u", uuid]) } else { fnv(&[mid, rid]) };
     Some(Event {
-        id: h & !0xffff | (hour / 24) as u64 & 0xffff,
+        id: if mid.is_empty() { event_id(&[b"u", uuid], hour) } else { event_id(&[mid, rid], hour) },
         hour,
         model: std::str::from_utf8(model).ok()?,
         flags,
@@ -217,7 +221,7 @@ impl Sink<'_> {
             return;
         }
         let model = self.db.model_id(e.model);
-        self.tiered.extend(self.db.models[self.tiered.len()..].iter().map(|m| price::tiered(&price::display(m))));
+        self.tiered.extend(self.db.models[self.tiered.len()..].iter().map(|m| price::tier(&price::display(m)).is_some()));
         let flags = if self.tiered[model as usize] { e.flags } else { e.flags & !price::LONG };
         let tag = model << 3 | flags as u16;
         let new = Msg { id: e.id & !0xffff | tag as u64, hour: e.hour, t: e.t.map(|v| v.min(u32::MAX as u64) as u32) };
@@ -365,7 +369,7 @@ pub struct Lock(#[allow(dead_code)] File);
 
 /// 同一时间只允许一个进程更新存档；别的进程正拿着锁就返回 None，锁文件打不开是错误。
 pub fn lock(path: &Path) -> Result<Option<Lock>, String> {
-    let fail = |e: io::Error| format!("存档目录用不了 {}：{e}", path.display());
+    let fail = |e: io::Error| crate::trf!("存档目录用不了 {}：{}", "Cannot use the data folder {}: {}", path.display(), e);
     let f = File::options().create(true).append(true).open(path).map_err(fail)?;
     // SAFETY: fd 在 f 存活期间有效；LOCK_EX | LOCK_NB。
     if unsafe { flock(f.as_raw_fd(), 2 | 4) } == 0 {
@@ -382,33 +386,52 @@ pub fn trim() {
     unsafe { malloc_trim(0) };
 }
 
-/// 有新内容返回 true。`cache` 是目录缓存文件（见 walk.rs）。
+/// 一处日志：根目录、它的目录缓存文件（见 walk.rs）、是不是 Codex 的
+pub struct Source {
+    pub root: PathBuf,
+    pub cache: PathBuf,
+    pub codex: bool,
+}
+
+#[cfg(test)]
 pub fn update(root: &Path, cache: &Path, db: &mut Db, now: u64) -> Result<bool, String> {
+    update_all(&[Source { root: root.into(), cache: cache.into(), codex: false }], db, now)
+}
+
+/// 有新内容返回 true。`from` 的第一处是 Claude Code 的。
+pub fn update_all(from: &[Source], db: &mut Db, now: u64) -> Result<bool, String> {
     recover_cutoff(db, now);
-    let names = fs::read(cache).unwrap_or_default();
-    let mut w = match walk(root, &names, &db.files, now) {
-        Some(w) if w.found > 0 => w,
+    let names: Vec<Vec<u8>> = from.iter().map(|s| fs::read(&s.cache).unwrap_or_default()).collect();
+    let mut walks: Vec<_> = from.iter().zip(&names).map(|(s, n)| walk(&s.root, n, &db.files, now).filter(|w| w.found > 0)).collect();
+    if walks.iter().all(Option::is_none) {
         // 日志目录没了或空了：历史照常显示，读取位置也留着
-        _ if !db.rows.is_empty() => return Ok(false),
-        _ => return Err(format!("{} 里没有会话记录", root.display())),
-    };
-    if let Some(b) = w.cache(root) {
-        // 只是缓存，写不成或写坏了下次重新列；先写别处再改名，免得留下半份
-        let tmp = cache.with_extension("dirs.tmp");
-        let _ = fs::write(&tmp, b).and_then(|_| fs::rename(&tmp, cache));
+        return if db.rows.is_empty() { Err(crate::trf!("{} 里没有会话记录", "No session logs in {}", from[0].root.display())) } else { Ok(false) };
     }
-    let mut todo = std::mem::take(&mut w.todo);
-    // 变短说明文件被重写过：从头读，重复的靠编号去掉
-    let from = |t: &Todo| if t.size < t.old { 0 } else { t.old };
-    let bytes = todo.iter().map(|t| t.size - from(t)).sum();
+    for (s, w) in from.iter().zip(&walks) {
+        if let Some(b) = w.as_ref().and_then(|w| w.cache(&s.root)) {
+            // 只是缓存，写不成或写坏了下次重新列；先写别处再改名，免得留下半份
+            let tmp = s.cache.with_extension("dirs.tmp");
+            let _ = fs::write(&tmp, b).and_then(|_| fs::rename(&tmp, &s.cache));
+        }
+    }
+    let mut todo: Vec<(Todo, bool)> = Vec::new();
+    for (s, w) in from.iter().zip(&mut walks) {
+        todo.extend(w.iter_mut().flat_map(|w| std::mem::take(&mut w.todo)).map(|t| (t, s.codex)));
+    }
+    // 变短说明文件被重写过：从头读，重复的靠编号去掉。Codex 的总是从头读，见 codex.rs
+    let from = |(t, codex): &(Todo, bool)| if *codex || t.size < t.old { 0 } else { t.old };
+    let bytes = todo.iter().map(|t| t.0.size - from(t)).sum();
     TOTAL.store(bytes, Relaxed);
     DONE.store(0, Relaxed);
-    let gone: Option<HashSet<u64>> = (w.known != db.files.len()).then(|| w.keys().collect());
-    drop(w);
+    // Claude 的目录一时不在，就先不清理读取位置
+    let known: usize = walks.iter().flatten().map(|w| w.known).sum();
+    let tidy = walks[0].is_some() && known != db.files.len();
+    let gone: Option<HashSet<u64>> = tidy.then(|| walks.iter().flatten().flat_map(|w| w.keys()).collect());
+    drop(walks);
     if todo.is_empty() && gone.is_none() {
         return Ok(false);
     }
-    todo.sort_by_key(|t| std::cmp::Reverse(t.size - from(t)));
+    todo.sort_by_key(|t| std::cmp::Reverse(t.0.size - from(t)));
     let direct = bytes >= DIRECT_FROM;
     let workers = if direct { 8 } else if bytes < 8 << 20 { 1 } else { 4 };
     let sink = Mutex::new(Sink { db, fresh: Fresh::default(), replaced: Vec::new(), tiered: Vec::new(), err: None });
@@ -417,10 +440,17 @@ pub fn update(root: &Path, cache: &Path, db: &mut Db, now: u64) -> Result<bool, 
         let mut buf = Buf::new(4 * CHUNK);
         while let Some(t) = todo.get(at.fetch_add(1, Relaxed)) {
             // 读不了的文件保持原位置，下次再试
-            if let Ok(end) = read_file(&t.path, from(t), direct, &mut buf, &sink) {
-                if end != t.old {
-                    ends.lock().unwrap().push((t.key, end));
-                }
+            let end = if t.1 {
+                crate::codex::read(&t.0.path).map(|f| {
+                    let mut s = sink.lock().unwrap();
+                    f.iter().for_each(|e| s.add(&e.event()));
+                    t.0.size
+                })
+            } else {
+                read_file(&t.0.path, from(t), direct, &mut buf, &sink)
+            };
+            if let Some(end) = end.ok().filter(|&e| e != t.0.old) {
+                ends.lock().unwrap().push((t.0.key, end));
             }
         }
     };

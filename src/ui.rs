@@ -1,12 +1,13 @@
 //! 界面：排版、动画调度、鼠标、窗口。
 //! 不动的部分画进一张底图；主图是单独一块像素，变形时由粒子引擎逐帧合成；每帧只重画真正变动的区域。
 
-use crate::charts::{Hov, Kind, Plot, KINDS};
+use crate::charts::{kind_names, types, Hov, Kind, Plot, KINDS};
 use crate::ffi::*;
 use crate::fx::{Fx, Style};
 use crate::gfx::*;
+use crate::lang::{self, en, tr};
 use crate::store::Db;
-use crate::view::{self, Range, View};
+use crate::view::{self, Range, Tool, View};
 use crate::{now, price, scan, Saved};
 use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, c_int, c_uint, CStr, CString};
@@ -45,9 +46,14 @@ enum Act {
     Range(usize),
     Money(bool),
     Kind(usize),
+    Tool(usize),
     Back,
 }
-const RANGES: [(&str, Range); 4] = [("今天", Range::Today), ("7 天", Range::Days(7)), ("30 天", Range::Days(30)), ("全部", Range::All)];
+const RANGES: [Range; 4] = [Range::Today, Range::Days(7), Range::Days(30), Range::All];
+const TOOLS: [Tool; 3] = [Tool::All, Tool::Claude, Tool::Codex];
+fn range_names() -> [&'static str; 4] {
+    if en() { ["Today", "7 days", "30 days", "All"] } else { ["今天", "7 天", "30 天", "全部"] }
+}
 
 /// 画面为什么变，决定主图怎么变形
 #[derive(Clone, Copy, PartialEq)]
@@ -69,6 +75,9 @@ struct Seg {
 }
 impl Seg {
     fn rect(&self) -> Box4 {
+        if self.items.is_empty() {
+            return [0.0; 4]; // 这次用不上的一组
+        }
         [self.x, self.y, self.items.iter().map(|i| i.1).sum::<f64>() + 6.0, 32.0]
     }
     fn pill(&self) -> [f64; 2] {
@@ -97,7 +106,7 @@ struct Morph {
 struct Scene {
     size: [f64; 3],
     base: Layer,
-    segs: [Seg; 3],
+    segs: [Seg; 4],
     back: Option<Box4>,
     /// 滚动数字的位置和目标文字
     tiles: [Box4; 4],
@@ -124,6 +133,8 @@ struct App {
     /// 钻进去的路径：起止日、名字，和从哪种图进来的
     path: Vec<(i64, i64, String, usize)>,
     kind: usize,
+    /// 只看哪个工具，TOOLS 的下标
+    tool: usize,
     money: bool,
     dark: bool,
     /// 系统设置里关了动画就不动
@@ -148,7 +159,7 @@ struct App {
     /// 主图变形
     fly: Clock,
     slide: Clock,
-    from_pills: [[f64; 2]; 3],
+    from_pills: [[f64; 2]; 4],
     from_says: [String; 4],
     from_share: Vec<(String, f64)>,
     hov: Hov,
@@ -170,6 +181,7 @@ impl App {
             range: 2,
             path: Vec::new(),
             kind: 0,
+            tool: 0,
             money: false,
             dark: false,
             motion: true,
@@ -188,7 +200,7 @@ impl App {
             main: Clock::new(0.7),
             fly: Clock::new(1.0),
             slide: Clock::new(0.14),
-            from_pills: [[0.0; 2]; 3],
+            from_pills: [[0.0; 2]; 4],
             from_says: Default::default(),
             from_share: Vec::new(),
             hov: Hov::None,
@@ -201,11 +213,18 @@ impl App {
     fn theme(&self) -> &'static Theme {
         if self.dark { &DARK } else { &LIGHT }
     }
+    fn subtitle(&self) -> String {
+        if self.err.is_some() {
+            return crate::trf!("更新失败，数据停在 {}", "Update failed, data from {}", self.asof);
+        }
+        let from = if self.db.as_ref().is_some_and(view::both) { tr("Claude Code 和 Codex", "Claude Code and Codex") } else { tr("桌面端 Code 和 CLI", "Desktop and CLI") };
+        crate::trf!("{} · {} 更新", "{} · updated {}", from, self.asof)
+    }
     fn rebuild(&mut self) {
         let n = now() as i64;
         self.hour = n / 3600;
-        let range = self.path.last().map_or(RANGES[self.range].1, |p| Range::Span { from: p.0, to: p.1 });
-        self.view = self.db.as_ref().map(|d| view::build(d, range, n, self.off));
+        let range = self.path.last().map_or(RANGES[self.range], |p| Range::Span { from: p.0, to: p.1 });
+        self.view = self.db.as_ref().map(|d| view::build_for(d, TOOLS[self.tool], range, n, self.off));
     }
 
     /// 数据或选项变了：记下现在的样子当起点，画面等下一次绘制时重排
@@ -240,7 +259,7 @@ impl App {
             let (mut sc, rect) = made.unwrap();
             sc.size = [w, h, k];
             sc.base = base;
-            for i in 0..3 {
+            for i in 0..4 {
                 if self.from_pills[i][1] == 0.0 {
                     self.from_pills[i] = sc.segs[i].pill();
                 }
@@ -269,7 +288,7 @@ impl App {
         show.draw(|cr| {
             let cv = Canvas::new(cr, texts);
             cv.rect(0.0, 0.0, rect[2], rect[3], t.card);
-            plot = Some(Plot::draw(KINDS[self.kind].1, &cv, t, v, rect[2], rect[3], self.money));
+            plot = Some(Plot::draw(KINDS[self.kind], &cv, t, v, rect[2], rect[3], self.money));
         });
         let plot = plot.unwrap();
         let (w, h) = (show.w, show.h);
@@ -498,6 +517,10 @@ impl App {
                 self.kind = k;
                 Why::Kind
             }
+            Act::Tool(k) if k != self.tool => {
+                self.tool = k;
+                Why::Data
+            }
             Act::Back if !self.path.is_empty() => {
                 self.kind = self.path.pop().map_or(self.kind, |p| p.3);
                 Why::Kind
@@ -513,7 +536,7 @@ impl App {
     fn dive(&mut self, x: f64, y: f64) -> bool {
         let Some((from, to, name)) = self.deeper(self.at(x, y)) else { return false };
         self.path.push((from, to, name, self.kind));
-        if KINDS[self.kind].1 == Kind::Calendar {
+        if KINDS[self.kind] == Kind::Calendar {
             self.kind = 0; // 一天在日历上只是一格，换成按小时的柱子
         }
         self.rebuild();
@@ -608,13 +631,13 @@ fn waiting(cv: &Canvas, t: &Theme, err: Option<&str>, w: f64, h: f64) {
     if total < 1 << 28 {
         return; // 平时更新只要几十毫秒，不闪进度条
     }
-    cv.text(cx, cy - 26.0, "第一次打开，正在读取全部会话记录", 14.0, true, t.ink, Al::C);
+    cv.text(cx, cy - 26.0, tr("第一次打开，正在读取全部会话记录", "First run: reading all session logs"), 14.0, true, t.ink, Al::C);
     let f = (done as f64 / total as f64).min(1.0);
     cv.round(cx - 160.0, cy, 320.0, 8.0, 4.0, t.grid, 1.0);
     if f > 0.0 {
         cv.round(cx - 160.0, cy, (320.0 * f).max(8.0), 8.0, 4.0, t.heat[3], 1.0);
     }
-    let s = format!("{:.1} / {:.1} GB，之后只读新增部分", done as f64 / 1e9, total as f64 / 1e9);
+    let s = crate::trf!("{:.1} / {:.1} GB，之后只读新增部分", "{:.1} / {:.1} GB. Later runs read only what is new", done as f64 / 1e9, total as f64 / 1e9);
     cv.text(cx, cy + 28.0, &s, 12.0, false, t.ink2, Al::C);
 }
 
@@ -626,23 +649,41 @@ fn compose(cv: &Canvas, app: &App, v: &View, w: f64, h: f64) -> (Scene, Box4) {
     let iw = w - 2.0 * m;
 
     // 切换按钮：底槽是静的，滑块和字每帧画
-    let seg = |names: &[&'static str], on: usize, act: &dyn Fn(usize) -> Act, place: f64| {
-        let items: Vec<_> = names.iter().enumerate().map(|(i, s)| (*s, cv.width(s, 12.0, true) + 24.0, i == on, act(i))).collect();
-        let mut s = Seg { x: 0.0, y: 14.0, items };
-        s.x = (m + (iw - s.rect()[2]) * place).round();
-        let r = s.rect();
-        cv.round(r[0], r[1], r[2], r[3], 8.0, t.grid, 1.0);
-        s
+    let seg = |names: &[&'static str], on: usize, act: &dyn Fn(usize) -> Act| {
+        let items = names.iter().enumerate().map(|(i, s)| (*s, cv.width(s, 12.0, true) + 24.0, i == on, act(i))).collect();
+        Seg { x: 0.0, y: 14.0, items }
     };
     let range = if app.path.is_empty() { app.range } else { usize::MAX };
-    let segs = [
-        seg(&RANGES.map(|r| r.0), range, &Act::Range, 0.0),
-        seg(&KINDS.map(|k| k.0), app.kind, &Act::Kind, 0.5),
-        seg(&["Token", "金额"], money as usize, &|i| Act::Money(i == 1), 1.0),
+    let both = app.db.as_ref().is_some_and(view::both);
+    let mut segs = [
+        seg(&range_names(), range, &Act::Range),
+        seg(&[], 0, &Act::Tool),
+        seg(&kind_names(), app.kind, &Act::Kind),
+        seg(&[tr("Token", "Tokens"), tr("金额", "Cost")], money as usize, &|i| Act::Money(i == 1)),
     ];
+    if both {
+        segs[1] = seg(&[tr("全部工具", "All tools"), "Claude", "Codex"], app.tool, &Act::Tool);
+    }
+    // 一行放得下就均匀排开，放不下就把工具切换挪到第二行
+    let wide = |s: &[Seg; 4], skip: usize| s.iter().enumerate().filter(|(i, _)| *i != skip).map(|(_, s)| s.rect()[2]).sum::<f64>();
+    let fits = wide(&segs, 9) + 36.0 <= iw;
+    let row: Vec<usize> = (0..4).filter(|&i| i != 1 || both && fits).collect();
+    let air = (iw - row.iter().map(|&i| segs[i].rect()[2]).sum::<f64>()) / (row.len() - 1) as f64;
+    let mut x = m;
+    for i in row {
+        segs[i].x = x.round();
+        x += segs[i].rect()[2] + air;
+    }
+    if both && !fits {
+        (segs[1].x, segs[1].y) = (m, 14.0 + 32.0 + 8.0);
+    }
+    for s in segs.iter().filter(|s| !s.items.is_empty()) {
+        let r = s.rect();
+        cv.round(r[0], r[1], r[2], r[3], 8.0, t.grid, 1.0);
+    }
 
     // 数字卡片
-    let mut y = 14.0 + 32.0 + gap;
+    let mut y = 14.0 + 32.0 + gap + if both && !fits { 40.0 } else { 0.0 };
     let tw = ((iw - 3.0 * gap) / 4.0).floor();
     let delta = |money: bool| {
         let Some((p, label)) = v.prev else { return String::new() };
@@ -652,7 +693,7 @@ fn compose(cv: &Canvas, app: &App, v: &View, w: f64, h: f64) -> (Scene, Box4) {
         }
         let r = new / old;
         if r >= 10.0 {
-            return format!("▲ {r:.0} 倍 {label}");
+            return crate::trf!("▲ {:.0} 倍 {}", "▲ {:.0}× {}", r, label);
         }
         let q = (r - 1.0) * 100.0;
         format!("{} {:.0}% {label}", if q >= 0.0 { "▲" } else { "▼" }, q.abs())
@@ -661,10 +702,10 @@ fn compose(cv: &Canvas, app: &App, v: &View, w: f64, h: f64) -> (Scene, Box4) {
     let rate = if input > 0 { v.t[4] as f64 / input as f64 * 100.0 } else { 0.0 };
     let says = [view::tok(v.total.tok as f64), view::usd(v.total.usd), view::tok(v.t[1] as f64), format!("{rate:.1}%")];
     let labels = [
-        ("总 token", delta(false)),
-        ("估算金额", delta(true)),
-        ("输出 token", "模型写出来的部分".to_string()),
-        ("缓存命中率", "输入走缓存的比例".to_string()),
+        (tr("总 token", "Total tokens"), delta(false)),
+        (tr("估算金额", "Estimated cost"), delta(true)),
+        (tr("输出 token", "Output tokens"), tr("模型写出来的部分", "Written by the model").to_string()),
+        (tr("缓存命中率", "Cache hit rate"), tr("输入走缓存的比例", "Input served from cache").to_string()),
     ];
     let mut tiles = [[0.0; 4]; 4];
     for (i, (label, sub)) in labels.iter().enumerate() {
@@ -685,22 +726,22 @@ fn compose(cv: &Canvas, app: &App, v: &View, w: f64, h: f64) -> (Scene, Box4) {
     let mut x = m + 16.0;
     let mut back = None;
     if let Some(p) = app.path.last() {
-        let bw = cv.width("‹ 返回", 12.0, true) + 20.0;
+        let bw = cv.width(tr("‹ 返回", "‹ Back"), 12.0, true) + 20.0;
         cv.round(x - 4.0, y + 9.0, bw, 25.0, 6.0, t.grid, 1.0);
-        cv.text(x - 4.0 + bw / 2.0, y + 21.5, "‹ 返回", 12.0, true, t.ink, Al::C);
+        cv.text(x - 4.0 + bw / 2.0, y + 21.5, tr("‹ 返回", "‹ Back"), 12.0, true, t.ink, Al::C);
         back = Some([x - 4.0, y + 9.0, bw, 25.0]);
         x += bw + 6.0;
         x += cv.text(x, y + 21.0, &p.2, 14.0, true, t.ink, Al::L) + 10.0;
     }
-    let what = if money { "金额" } else { " token" };
-    let title = match KINDS[app.kind].1 {
+    let what = if money { tr("金额", " cost") } else { tr(" token", " tokens") };
+    let title = match KINDS[app.kind] {
         Kind::Bars | Kind::River => format!("{}{what}", v.unit),
-        Kind::Calendar => format!("每天{what}"),
-        Kind::Clock => format!("什么时候用得多 · {}", what.trim()),
-        Kind::Flow => format!("{}流向：型号 → 种类", what.trim()),
+        Kind::Calendar => format!("{}{what}", tr("每天", "Daily")),
+        Kind::Clock => crate::trf!("什么时候用得多 · {}", "When it is used · {}", what.trim()),
+        Kind::Flow => if en() { format!("Where the {} go{}: model → type", what.trim(), if money { "es" } else { "" }) } else { format!("{}流向：型号 → 种类", what.trim()) },
     };
     x += cv.text(x, y + 21.0, &title, 14.0, true, t.ink, Al::L);
-    if matches!(KINDS[app.kind].1, Kind::Bars | Kind::River) {
+    if matches!(KINDS[app.kind], Kind::Bars | Kind::River) {
         // 放不下时从金额小的型号开始省，下面的表里都有
         let mut lx = w - m - 16.0;
         let mut room = lx - x - 20.0;
@@ -721,8 +762,9 @@ fn compose(cv: &Canvas, app: &App, v: &View, w: f64, h: f64) -> (Scene, Box4) {
 
     // 型号明细，数字下面是每百万 token 的单价
     cv.card(t, m, y, iw, th);
-    cv.text(m + 16.0, y + 20.0, "模型", 12.0, false, t.ink2, Al::L);
-    let cols = ["输入", "输出", "缓存写入", "缓存读取", "合计", "金额"];
+    cv.text(m + 16.0, y + 20.0, tr("模型", "Model"), 12.0, false, t.ink2, Al::L);
+    let [c1, c2, c3, c4] = types();
+    let cols = [c1, c2, c3, c4, tr("合计", "Total"), tr("金额", "Cost")];
     let (c0, share_w) = (m + 16.0 + 100.0, SHARE + 48.0);
     // 缓存写入有两个单价，列宽一些
     let part = [0.9, 1.0, 1.3, 1.0, 1.0, 1.0];
@@ -732,17 +774,18 @@ fn compose(cv: &Canvas, app: &App, v: &View, w: f64, h: f64) -> (Scene, Box4) {
         cv.text(right[i], y + 20.0, s, 12.0, false, t.ink2, Al::R);
     }
     let sx = (m + iw - 16.0 - share_w).round();
-    cv.text(sx, y + 20.0, if money { "金额占比" } else { "token 占比" }, 12.0, false, t.ink2, Al::L);
+    cv.text(sx, y + 20.0, if money { tr("金额占比", "Share of cost") } else { tr("token 占比", "Share of tokens") }, 12.0, false, t.ink2, Al::L);
     cv.hline(m + 16.0, m + iw - 16.0, y + 37.0, t.grid);
     let mut share = Vec::new();
     for (i, s) in v.series.iter().enumerate() {
         let ry = y + 58.0 + i as f64 * ROW;
         let rgb = t.tint(s.tint);
         cv.round(m + 16.0, ry - 5.0, 10.0, 10.0, 3.0, rgb, 1.0);
-        let two = price::tiered(&s.name);
+        let tier = price::tier(&s.name);
+        let two = tier.is_some();
         cv.text(m + 32.0, if two { ry - 7.0 } else { ry }, &cv.fit(&s.name, 12.0, true, 84.0), 12.0, true, t.ink, Al::L);
         if two {
-            cv.text(m + 32.0, ry + 8.0, "≤10 万 token 价", 11.0, false, t.ink2, Al::L);
+            cv.text(m + 32.0, ry + 8.0, &crate::trf!("≤{} token 价", "Up to {} tokens", view::axis(tier.unwrap_or(0) as f64, false)), 11.0, false, t.ink2, Al::L);
         }
         let vals = [
             view::tok(s.t[0] as f64),
@@ -758,7 +801,7 @@ fn compose(cv: &Canvas, app: &App, v: &View, w: f64, h: f64) -> (Scene, Box4) {
         }
         if let Some(p) = s.price {
             let u = p.map(price::unit);
-            let unit = [u[0].clone(), u[1].clone(), format!("{} / {}", u[2], u[3]), u[4].clone()];
+            let unit = [u[0].clone(), u[1].clone(), if p[2] > 0.0 { format!("{} / {}", u[2], u[3]) } else { "—".into() }, u[4].clone()];
             for (j, x) in unit.iter().enumerate() {
                 cv.text(right[j], ry + 8.0, x, 11.0, false, t.ink2, Al::R);
             }
@@ -774,17 +817,17 @@ fn compose(cv: &Canvas, app: &App, v: &View, w: f64, h: f64) -> (Scene, Box4) {
 
     // 页脚：窄窗口放得下几句写几句
     let mut say = vec![
-        "小字是每百万 token 的 API 标价（缓存写入分 5 分钟 / 1 小时）。".to_string(),
-        "订阅账户不按这个数扣钱。".into(),
-        "点柱子或日历格子看细节。".into(),
-        format!("历史从 {} 起。", view::date(v.first_day)),
-        format!("价格表 {}。", price::AS_OF),
+        tr("小字是每百万 token 的 API 标价（缓存写入分短、长两档）。", "Small print: API list price per million tokens (cache writes: short / long).").to_string(),
+        tr("订阅账户不按这个数扣钱。", " Subscriptions are not billed this way.").into(),
+        tr("点柱子或日历格子看细节。", " Click a bar or a day for details.").into(),
+        crate::trf!("历史从 {} 起。", " History since {}.", view::date(v.first_day)),
+        crate::trf!("价格表 {}。", " Prices as of {}.", price::AS_OF),
     ];
     if v.series.iter().any(|s| !s.exact) {
-        say.insert(0, "≈：没有这个型号的标价，按同系列估。".into());
+        say.insert(0, tr("≈：没有这个型号的标价，按同系列估。", "≈: no list price for this model, estimated from its family. ").into());
     }
     if let Some(e) = &app.err {
-        say = vec![format!("更新失败：{e}")];
+        say = vec![crate::trf!("更新失败：{}", "Update failed: {}", e)];
     }
     let mut foot = String::new();
     for s in say {
@@ -902,18 +945,15 @@ unsafe extern "C" fn done(_: P) -> c_int {
         let s = (now() as i64 + a.off).rem_euclid(86_400);
         let clock = format!("{:02}:{:02}", s / 3600, s / 60 % 60);
         let old = a.err.take();
-        let sub = match r {
+        match r {
             Ok(db) => {
                 fresh |= a.db.as_ref().is_none_or(|o| o.rows != db.rows);
                 a.db = Some(db);
                 a.asof = clock;
-                format!("桌面端 Code 和 CLI · {} 更新", a.asof)
             }
-            Err(e) => {
-                a.err = Some(e);
-                format!("更新失败，数据停在 {}", a.asof)
-            }
-        };
+            Err(e) => a.err = Some(e),
+        }
+        let sub = a.subtitle();
         // 每分钟的自动更新：没有新用量、也没跨小时就不重算、不动；页脚的出错说明变了也要重排
         if fresh || a.err != old || a.hour != now() as i64 / 3600 {
             if !first && a.err == old && a.moving() {
@@ -1082,6 +1122,33 @@ unsafe extern "C" fn on_key(_: P, ev: P, _: P) -> c_int {
     1
 }
 
+fn name() -> &'static str {
+    tr("Claude 用量", "Claude Usage")
+}
+thread_local!(static BUTTONS: Cell<[P; 2]> = const { Cell::new([null_mut(); 2]) });
+/// 标题栏上的字，换语言时重写一遍
+unsafe fn say(win: P, bar: P) {
+    let [btn, word] = BUTTONS.get();
+    gtk_window_set_title(win, c(name()).as_ptr());
+    gtk_header_bar_set_title(bar, c(name()).as_ptr());
+    gtk_widget_set_tooltip_text(btn, c(tr("立即更新", "Update now")).as_ptr());
+    gtk_button_set_label(word, c(tr("EN", "中")).as_ptr());
+    gtk_widget_set_tooltip_text(word, c(tr("Switch to English", "切换到中文")).as_ptr());
+}
+unsafe extern "C" fn on_lang(_: P, _: P) {
+    lang::toggle();
+    let [_, bar, win] = W.with(|w| *w.borrow());
+    say(win, bar);
+    let sub = with(|a| {
+        a.rebuild();
+        a.change(Why::Kind);
+        a.subtitle()
+    });
+    gtk_header_bar_set_subtitle(bar, c(&sub).as_ptr());
+    redraw();
+    play();
+}
+
 unsafe extern "C" fn on_reload(_: P, _: P) {
     start_refresh(None);
 }
@@ -1102,7 +1169,6 @@ unsafe extern "C" fn on_activate(app: P, _: P) {
         return;
     }
     let win = gtk_application_window_new(app);
-    gtk_window_set_title(win, c"Claude 用量".as_ptr());
     // 不设窗口图标：桌面按 prgname 对应 .desktop 里的图标，设了只会多解一遍 SVG
     // 上次关窗时的大小
     let old = std::fs::read_to_string(size_file()).unwrap_or_default();
@@ -1113,13 +1179,16 @@ unsafe extern "C" fn on_activate(app: P, _: P) {
     connect(win, c"destroy", on_destroy as *const ());
     connect(win, c"key-press-event", on_key as *const ());
     let bar = gtk_header_bar_new();
-    gtk_header_bar_set_title(bar, c"Claude 用量".as_ptr());
-    gtk_header_bar_set_subtitle(bar, c"正在读取…".as_ptr());
+    gtk_header_bar_set_subtitle(bar, c(tr("正在读取…", "Reading…")).as_ptr());
     crate::bar::controls(bar);
     let btn = crate::bar::button(crate::bar::REFRESH, c"image-button");
-    gtk_widget_set_tooltip_text(btn, c"立即更新".as_ptr());
+    let word = gtk_button_new_with_label(c"".as_ptr());
+    connect(word, c"clicked", on_lang as *const ());
+    BUTTONS.set([btn, word]);
     connect(btn, c"clicked", on_reload as *const ());
     gtk_header_bar_pack_end(bar, btn);
+    gtk_header_bar_pack_end(bar, word);
+    say(win, bar);
     gtk_window_set_titlebar(win, bar);
 
     let area = gtk_drawing_area_new();
@@ -1149,7 +1218,7 @@ unsafe extern "C" fn on_activate(app: P, _: P) {
             let mut db = Db::default();
             (db.models, db.rows) = (s.db.models.clone(), s.db.rows.clone());
             a.db = Some(db);
-            a.asof = "上次".into();
+            a.asof = tr("上次", "last time").into();
             a.rebuild();
             a.change(Why::First);
         }),
@@ -1186,7 +1255,7 @@ pub fn run() {
     // SAFETY: 全部在主线程；字符串字面量都以 0 结尾。
     unsafe {
         g_set_prgname(c"claude-usage".as_ptr());
-        g_set_application_name(c"Claude 用量".as_ptr());
+        g_set_application_name(c(name()).as_ptr());
         let app = gtk_application_new(c"local.ClaudeUsage".as_ptr(), 0);
         connect(app, c"activate", on_activate as *const ());
         g_application_run(app, 0, null_mut());
@@ -1211,6 +1280,13 @@ pub fn png(a: &[String]) -> Result<(), String> {
     let (w, h, kind) = (n(1, 1000.0), n(2, 753.0), n(4, 0.0) as usize);
     let from: Option<usize> = a.get(7).and_then(|s| s.strip_prefix("from=")).and_then(|s| s.parse().ok());
     let mut app = offscreen(n(3, 2.0) as usize, from.unwrap_or(kind), is(5, "dark"), is(6, "usd"))?;
+    // 末尾可加 tool=1（Claude）或 tool=2（Codex）
+    let mut a = a.to_vec();
+    if let Some(k) = a.last().and_then(|s| s.strip_prefix("tool=")?.parse::<usize>().ok()) {
+        a.pop();
+        app.tool = k.min(2);
+        app.rebuild();
+    }
     let img = Layer::new(w, h, 1.0, true);
     let mut r = Vec::new();
     img.draw(|cr| {

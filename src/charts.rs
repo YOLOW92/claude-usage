@@ -2,6 +2,7 @@
 
 use crate::fx::Dot;
 use crate::gfx::*;
+use crate::lang::{en, tr};
 use crate::view::{self, View};
 use std::f64::consts::TAU;
 
@@ -13,8 +14,10 @@ pub enum Kind {
     Clock,
     Flow,
 }
-pub const KINDS: [(&str, Kind); 5] =
-    [("柱状", Kind::Bars), ("河流", Kind::River), ("日历", Kind::Calendar), ("时钟", Kind::Clock), ("流向", Kind::Flow)];
+pub const KINDS: [Kind; 5] = [Kind::Bars, Kind::River, Kind::Calendar, Kind::Clock, Kind::Flow];
+pub fn kind_names() -> [&'static str; 5] {
+    if en() { ["Bars", "River", "Calendar", "Clock", "Flow"] } else { ["柱状", "河流", "日历", "时钟", "流向"] }
+}
 
 /// 鼠标指着什么
 #[derive(Clone, Copy, PartialEq, Default, Debug)]
@@ -72,7 +75,9 @@ pub struct Plot {
 }
 
 /// 种类：输入、输出、缓存写入、缓存读取
-const TYPES: [&str; 4] = ["输入", "输出", "缓存写入", "缓存读取"];
+pub fn types() -> [&'static str; 4] {
+    if en() { ["Input", "Output", "Cache write", "Cache read"] } else { ["输入", "输出", "缓存写入", "缓存读取"] }
+}
 fn typed<T: Copy + std::ops::Add<Output = T>>(t: &[T; 5]) -> [T; 4] {
     [t[0], t[1], t[2] + t[3], t[4]]
 }
@@ -291,8 +296,8 @@ impl Plot {
     pub fn tip(&self, t: &Theme, v: &View, h: Hov, money: bool) -> Option<(String, Vec<(Option<u32>, String, String)>, [f64; 3])> {
         let r = self.light(v, h)?;
         let two = |q: &view::Val| {
-            let other = if money { ("token", view::tok(q.tok as f64)) } else { ("金额", view::usd(q.usd)) };
-            [(None, "合计".to_string(), view::val(q.get(money), money)), (None, other.0.to_string(), other.1)]
+            let other = if money { (tr("token", "Tokens"), view::tok(q.tok as f64)) } else { (tr("金额", "Cost"), view::usd(q.usd)) };
+            [(None, tr("合计", "Total").to_string(), view::val(q.get(money), money)), (None, other.0.to_string(), other.1)]
         };
         let beside = [r[0] + r[2] + 6.0, r[0] - 6.0, r[1] + r[3] * 0.45];
         Some(match (&self.body, h) {
@@ -312,7 +317,7 @@ impl Plot {
                 let d = v.days.get(i)?;
                 let mut rows = two(&d.sum).to_vec();
                 if let (true, Some(s)) = (d.sum.tok > 0, v.series.get(d.top)) {
-                    rows.push((Some(t.tint(s.tint)), "用得最多".into(), s.name.clone()));
+                    rows.push((Some(t.tint(s.tint)), tr("用得最多", "Most used").into(), s.name.clone()));
                 }
                 (format!("{} {}", view::date(d.day), view::week_name(view::weekday(d.day))), rows, beside)
             }
@@ -337,15 +342,16 @@ impl Plot {
                 let b = bands.iter().find(|b| b.slot == s && b.kind == k)?;
                 let m = v.series.get(s)?;
                 let mut rows = two(&b.val).to_vec();
-                rows[0].1 = if money { "金额" } else { "token" }.into();
+                rows[0].1 = if money { tr("金额", "Cost") } else { tr("token", "Tokens") }.into();
                 let all = m.val.get(money);
-                rows.push((None, "占该型号".into(), format!("{:.1}%", if all > 0.0 { b.val.get(money) / all * 100.0 } else { 0.0 })));
+                rows.push((None, tr("占该型号", "Of this model").into(), format!("{:.1}%", if all > 0.0 { b.val.get(money) / all * 100.0 } else { 0.0 })));
                 if let Some(p) = m.price {
+                    let writes = p[2] > 0.0;
                     let p = p.map(crate::price::unit);
-                    rows.push((None, "每百万".into(), [p[0].clone(), p[1].clone(), format!("{} / {}", p[2], p[3]), p[4].clone()][k].clone()));
+                    rows.push((None, tr("每百万", "Per million").into(), [p[0].clone(), p[1].clone(), if writes { format!("{} / {}", p[2], p[3]) } else { "—".into() }, p[4].clone()][k].clone()));
                 }
                 let x = mix(*x0, *x1, 0.5);
-                (format!("{} · {}", m.name, TYPES[k]), rows, [x + 14.0, x - 14.0, (b.y0 + b.y1 + b.h) / 2.0])
+                (format!("{} · {}", m.name, types()[k]), rows, [x + 14.0, x - 14.0, (b.y0 + b.y1 + b.h) / 2.0])
             }
             _ => return None,
         })
@@ -426,8 +432,10 @@ fn bars(cv: &Canvas, t: &Theme, v: &View, w: f64, h: f64, money: bool) -> Plot {
                 cv.rect(dx, y, 6.0f64.min(x + pw - dx), 1.0, t.ink2);
                 dx += 10.0;
             }
-            let per = ["", "天", "周", "月", "季", "年"][(v.grain as usize).min(5)];
-            let s = format!("有用量的{per}平均 {}", view::val(avg, money));
+            let g = (v.grain as usize).min(5);
+            let per = if en() { ["", "day", "week", "month", "quarter", "year"][g] } else { ["", "天", "周", "月", "季", "年"][g] };
+            let avg = view::val(avg, money);
+            let s = if en() { format!("Average active {per} {avg}") } else { format!("有用量的{per}平均 {avg}") };
             // 默认在左端；最高的柱子也在左边、两个字会碰上时换到右端
             let tw = cv.width(&s, 11.0, false);
             let peak = v.buckets.iter().position(|b| b.sum.get(money) == max).map_or(0.0, |i| x + (i as f64 + 0.5) * step);
@@ -441,7 +449,7 @@ fn bars(cv: &Canvas, t: &Theme, v: &View, w: f64, h: f64, money: bool) -> Plot {
             cv.text((x + (i as f64 + 0.5) * step).clamp(x + hw, x + pw - hw), bottom - px(max) - 11.0, &s, 12.0, true, t.ink, Al::C);
         }
     } else {
-        nothing(cv, t, w, h, "这段时间没有用量");
+        nothing(cv, t, w, h, tr("这段时间没有用量", "No usage in this period"));
     }
     Plot { kind: Kind::Bars, shapes, body: Body::Time { x, step, top, bottom }, edges: Vec::new() }
 }
@@ -457,7 +465,7 @@ fn river(cv: &Canvas, t: &Theme, v: &View, w: f64, h: f64, money: bool) -> Plot 
     let mut shapes = Vec::new();
     let mut edges: Vec<Vec<f64>> = Vec::new();
     if max <= 0.0 {
-        nothing(cv, t, w, h, "这段时间没有用量");
+        nothing(cv, t, w, h, tr("这段时间没有用量", "No usage in this period"));
     } else {
         let (mid, k) = ((top + bottom) / 2.0, (bottom - top) / max);
         cv.hline(x, w - 16.0, mid, t.grid);
@@ -563,7 +571,8 @@ fn calendar(cv: &Canvas, t: &Theme, v: &View, w: f64, h: f64, money: bool) -> Pl
         if many {
             cv.text(bx, by - 8.0, &year(from).to_string(), 12.0, true, t.ink2, Al::L);
         } else {
-            for (r, s) in [(0, "周一"), (2, "周三"), (4, "周五"), (6, "周日")] {
+            for r in [0usize, 2, 4, 6] {
+                let s = view::week_name(r);
                 cv.text(bx - 8.0, by + (r as f64 + 0.5) * cell - 1.0, s, 11.0, false, t.ink2, Al::R);
             }
         }
@@ -573,7 +582,7 @@ fn calendar(cv: &Canvas, t: &Theme, v: &View, w: f64, h: f64, money: bool) -> Pl
             at.push((x as f32, y as f32));
             let (_, m, dd) = crate::scan::civil(d.day);
             if !many && dd <= 7 && view::weekday(d.day) == 0 && x + 30.0 < w {
-                cv.text(x, by - 9.0, &format!("{m} 月"), 11.0, false, t.ink2, Al::L);
+                cv.text(x, by - 9.0, &view::month_name(m), 11.0, false, t.ink2, Al::L);
             }
             let q = d.sum.get(money);
             // 用量跨度大，开平方后再分级，小的日子也看得出差别
@@ -625,7 +634,7 @@ fn clock(cv: &Canvas, t: &Theme, v: &View, w: f64, h: f64, money: bool) -> Plot 
     let (sum, top) = (hours.iter().sum::<f64>(), hours.iter().copied().fold(0.0, f64::max));
     let mut shapes = Vec::new();
     if sum <= 0.0 {
-        nothing(cv, t, w, h, "这段时间没有逐小时的记录");
+        nothing(cv, t, w, h, tr("这段时间没有逐小时的记录", "No hourly data for this period"));
         return Plot { kind: Kind::Clock, shapes, body: Body::Clock { left, right, hole, r }, edges: Vec::new() };
     }
     for c in [left, right] {
@@ -662,15 +671,15 @@ fn clock(cv: &Canvas, t: &Theme, v: &View, w: f64, h: f64, money: bool) -> Plot 
         }
     }
     cv.text(left.0, cy, "24h", 12.0, true, t.ink2, Al::C);
-    cv.text(right.0, cy, "周", 12.0, true, t.ink2, Al::C);
+    cv.text(right.0, cy, tr("周", "Wk"), 12.0, true, t.ink2, Al::C);
     // 中间：读出来的结论
     let (cx, room) = (w / 2.0, right.0 - left.0 - 2.0 * r - 60.0);
     let busy = (0..24).max_by(|a, b| hours[*a].total_cmp(&hours[*b])).unwrap_or(0);
     let night: f64 = hours[..6].iter().sum::<f64>() / sum * 100.0;
     let says = [
-        ("最忙的钟点", format!("{busy}:00–{}:00", busy + 1)),
-        ("最忙的一格", format!("{} {}:00", view::week_name(most.1), most.2)),
-        ("0–6 点占", format!("{night:.0}%")),
+        (tr("最忙的钟点", "Busiest hour"), format!("{busy}:00–{}:00", busy + 1)),
+        (tr("最忙的一格", "Busiest slot"), format!("{} {}:00", view::week_name(most.1), most.2)),
+        (tr("0–6 点占", "From 0:00 to 6:00"), format!("{night:.0}%")),
     ];
     if room >= 90.0 {
         for (i, (a, b)) in says.iter().enumerate() {
@@ -678,7 +687,7 @@ fn clock(cv: &Canvas, t: &Theme, v: &View, w: f64, h: f64, money: bool) -> Plot 
             cv.text(cx, y - 11.0, a, 12.0, false, t.ink2, Al::C);
             cv.text(cx, y + 9.0, b, 14.0, true, t.ink, Al::C);
         }
-        cv.text(cx, h - 12.0, &format!("右圈由内到外：周一到周日 · 按 {} 天逐小时记录", v.heat_days), 11.0, false, t.ink2, Al::C);
+        cv.text(cx, h - 12.0, &crate::trf!("右圈由内到外：周一到周日 · 按 {} 天逐小时记录", "Right dial, inside out: Mon to Sun · {} days of hourly data", v.heat_days), 11.0, false, t.ink2, Al::C);
     }
     Plot { kind: Kind::Clock, shapes, body: Body::Clock { left, right, hole, r }, edges: Vec::new() }
 }
@@ -703,7 +712,7 @@ fn flow(cv: &Canvas, t: &Theme, v: &View, w: f64, h: f64, money: bool) -> Plot {
     let mut shapes = Vec::new();
     let mut bands = Vec::new();
     if total <= 0.0 {
-        nothing(cv, t, w, h, "这段时间没有用量");
+        nothing(cv, t, w, h, tr("这段时间没有用量", "No usage in this period"));
         return Plot { kind: Kind::Flow, shapes, body: Body::Flow { bands, x0, x1 }, edges: Vec::new() };
     }
     let rows: Vec<&view::Series> = v.series.iter().filter(|s| s.val.get(money) > 0.0).collect();
@@ -765,7 +774,7 @@ fn flow(cv: &Canvas, t: &Theme, v: &View, w: f64, h: f64, money: bool) -> Plot {
         let hh = q * unit;
         let y = into[k] - hh;
         cv.round(x1 + 3.0, y, 7.0, hh.max(2.0), 2.0, t.ink2, 1.0);
-        cv.text(x1 + 18.0, y + hh / 2.0, &format!("{}  {}", TYPES[k], view::val(*q, money)), 12.0, false, t.ink, Al::L);
+        cv.text(x1 + 18.0, y + hh / 2.0, &format!("{}  {}", types()[k], view::val(*q, money)), 12.0, false, t.ink, Al::L);
     }
     Plot { kind: Kind::Flow, shapes, body: Body::Flow { bands, x0, x1 }, edges: Vec::new() }
 }

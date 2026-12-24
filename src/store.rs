@@ -169,7 +169,7 @@ fn fold_days(rows: &mut Rows, last: u32, off: i64) -> bool {
 
 /// 旧格式给所有型号都打了 LONG；不分档计价的型号去掉它，合并同键的行
 fn drop_useless_long(d: &mut Db) {
-    let tiered: Vec<bool> = d.models.iter().map(|m| price::tiered(&price::display(m))).collect();
+    let tiered: Vec<bool> = d.models.iter().map(|m| price::tier(&price::display(m)).is_some()).collect();
     for (mut k, t) in std::mem::take(&mut d.rows) {
         if !tiered.get(k.model as usize).is_some_and(|&t| t) {
             k.flags &= !price::LONG;
@@ -251,10 +251,10 @@ impl Db {
                     None => broken = true,
                 },
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("读不了存档 {}：{e}", p.display())),
+                Err(e) => return Err(crate::trf!("读不了存档 {}：{}", "Cannot read the history file {}: {}", p.display(), e)),
             }
         }
-        if broken { Err(format!("存档损坏：{}", path.display())) } else { Ok(Db::default()) }
+        if broken { Err(crate::trf!("存档损坏：{}", "History file is damaged: {}", path.display())) } else { Ok(Db::default()) }
     }
 
     /// 已计入的消息里最晚的小时；时间戳在 `now` 一天以后的不算。

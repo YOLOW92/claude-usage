@@ -192,7 +192,7 @@ impl<'a> Walker<'a> {
             // 工具输出目录里只有正文，几万个文件，跳过
             if ft.is_dir() && name != "tool-results" {
                 subs.push(if dir.is_empty() { bytes.to_vec() } else { [dir, b"/", bytes].concat() });
-            } else if ft.is_file() && Path::new(&name).extension().is_some_and(|x| x == "jsonl") {
+            } else if ft.is_file() && (name.as_bytes().ends_with(b".jsonl") || name.as_bytes().ends_with(b".jsonl.zst")) {
                 let Ok(len) = u8::try_from(bytes.len()) else { continue };
                 files.extend_from_slice(&fnv(&[e.path().as_os_str().as_bytes()]).to_le_bytes());
                 files.push(len);
