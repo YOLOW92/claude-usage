@@ -1,0 +1,21 @@
+[package]
+name = "claude-usage"
+version = "0.1.0"
+edition = "2021"
+description = "Claude Code token usage by model, in a tiny native Linux window"
+license = "MIT"
+repository = "https://github.com/YOLOW92/claude-usage"
+publish = false
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# 粒子引擎的测试不开优化要跑二十多秒
+[profile.test]
+opt-level = 2
