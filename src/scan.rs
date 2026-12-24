@@ -31,12 +31,12 @@ pub static DONE: AtomicU64 = AtomicU64::new(0);
 
 /// 去重编号只留这么多天；日志本身早就被 Claude Code 清掉了。
 const KEEP_DAYS: u32 = 120;
-const CHUNK: usize = 1 << 20;
+pub const CHUNK: usize = 1 << 20;
 /// 文件系统和磁盘的块大小；直接读盘要求位置、长度、内存地址都对齐到它
 const PAGE: usize = 4096;
 /// 新增超过这么多（基本只有第一次）就绕过系统的文件缓存直接读盘：
 /// 省一次拷贝，也不把别的程序的缓存全挤出去
-const DIRECT_FROM: u64 = 1 << 30;
+pub const DIRECT_FROM: u64 = 1 << 30;
 const O_DIRECT: c_int = if cfg!(any(target_arch = "arm", target_arch = "aarch64")) { 0o200000 } else { 0o40000 };
 
 /// 去重编号：高 48 位哈希，低 16 位是日期
@@ -61,6 +61,12 @@ pub fn hour_of(ts: &[u8]) -> Option<u32> {
     let n = |a: usize, b: usize| json::num(&ts[a..b]) as i64;
     let days = days_from_civil(n(0, 4), n(5, 7), n(8, 10));
     u32::try_from(days * 24 + n(11, 13)).ok()
+}
+
+/// `2026-12-24T10:23:39.210Z` → 1970 年起的秒数
+pub fn stamp(ts: &[u8]) -> Option<f64> {
+    let n = |a: usize, b: usize| ts.get(a..b).map(|v| json::num(v) as f64);
+    Some(hour_of(ts)? as f64 * 3600.0 + n(14, 16)? * 60.0 + n(17, 19)? + n(20, 23).unwrap_or(0.0) / 1e3)
 }
 
 pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
@@ -225,19 +231,15 @@ impl Sink<'_> {
         let flags = if self.tiered[model as usize] { e.flags } else { e.flags & !price::LONG };
         let tag = model << 3 | flags as u16;
         let new = Msg { id: e.id & !0xffff | tag as u64, hour: e.hour, t: e.t.map(|v| v.min(u32::MAX as u64) as u32) };
-        let fuller = |old: Msg| {
-            let best = if new.total() > old.total() { new } else { old };
-            Msg { hour: old.hour.min(new.hour), ..best }
-        };
         if let Some(m) = self.fresh.get(new.key()) {
-            *m = fuller(*m);
+            *m = m.fuller(new);
             return;
         }
         match self.db.seen.find(new.key()) {
             Ok(Known::No) => self.fresh.insert(new),
-            Ok(Known::Counted) => {}
+            Ok(Known::Counted(_)) => {}
             Ok(Known::With(old)) => {
-                let m = fuller(old);
+                let m = old.fuller(new);
                 if m != old {
                     self.replaced.push(old);
                     self.fresh.insert(m);
@@ -281,13 +283,13 @@ impl Sink<'_> {
 }
 
 /// 一块内存：前面放上一段剩下的半行，后面 CHUNK 字节读新内容，分界处对齐到 PAGE。没用到的部分不占物理内存。
-struct Buf {
+pub struct Buf {
     mem: Vec<u8>,
     head: usize,
 }
 
 impl Buf {
-    fn new(room: usize) -> Buf {
+    pub fn new(room: usize) -> Buf {
         let mem = vec![0; room + PAGE + CHUNK];
         let head = room + mem[room..].as_ptr().align_offset(PAGE);
         Buf { mem, head }
@@ -306,8 +308,15 @@ impl Buf {
     }
 }
 
-/// 读 [from, 文件尾) 里的整行，返回读到的位置（最后一个换行之后）。
-fn read_file(p: &Path, from: u64, mut direct: bool, buf: &mut Buf, sink: &Mutex<Sink>) -> io::Result<u64> {
+fn read_file(p: &Path, from: u64, direct: bool, buf: &mut Buf, sink: &Mutex<Sink>) -> io::Result<u64> {
+    read_events(p, from, direct, buf, |batch| {
+        let mut s = sink.lock().unwrap();
+        batch.iter().for_each(|e| s.add(e));
+    })
+}
+
+/// 读 [from, 文件尾) 里的整行，每读一块把其中的用量交给 `each`；返回读到的位置（最后一个换行之后）。
+pub fn read_events(p: &Path, from: u64, mut direct: bool, buf: &mut Buf, mut each: impl FnMut(&[Event])) -> io::Result<u64> {
     let mut f = match File::options().read(true).custom_flags(if direct { O_DIRECT } else { 0 }).open(p) {
         Err(_) if direct => File::open(p),
         r => r,
@@ -349,8 +358,7 @@ fn read_file(p: &Path, from: u64, mut direct: bool, buf: &mut Buf, sink: &Mutex<
             pos = at + start as u64 - head as u64;
         }
         if !batch.is_empty() {
-            let mut s = sink.lock().unwrap();
-            batch.iter().for_each(|e| s.add(e));
+            each(&batch);
         }
         drop(batch);
         if n < CHUNK {
@@ -519,6 +527,8 @@ mod tests {
         assert_eq!((e.t, e.model, e.flags), ([2, 7, 20, 10, 100], "claude-opus-5-6", 0));
         assert_eq!(civil(e.hour as i64 / 24), (2026, 12, 24));
         assert_eq!(e.hour % 24, 10);
+        assert_eq!(stamp(T.as_bytes()), Some(e.hour as f64 * 3600.0 + 23.0 * 60.0 + 39.21));
+        assert_eq!((stamp(b"2026-12-24T10:23:39Z"), stamp(b"2026-12-24T10:2")), (stamp(b"2026-12-24T10:23:39.000Z"), None));
         assert!(parse_line(line("1", T, "<synthetic>", 7).as_bytes()).is_none());
         assert!(parse_line(&l.as_bytes()[..l.len() - 1]).is_none());
     }

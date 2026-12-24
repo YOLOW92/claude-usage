@@ -22,11 +22,19 @@ Name[zh_CN]=Claude 用量
 Name[zh]=Claude 用量
 Comment=Token usage by model for Claude Code and Codex
 Comment[zh_CN]=Claude Code 和 Codex 每个模型的 token 用量
-Exec=$HOME/.local/bin/claude-usage
+Exec=$HOME/.local/bin/claude-usage --float
+StartupNotify=false
+Actions=main;
 Icon=claude-usage
 Terminal=false
 Categories=Utility;
 Keywords=claude;codex;token;usage;用量;
 StartupWMClass=claude-usage
+
+[Desktop Action main]
+Name=Open the main window
+Name[zh_CN]=打开主窗口
+Name[zh]=打开主窗口
+Exec=$HOME/.local/bin/claude-usage
 EOF
 echo "Installed. Look for \"Claude Usage\" in your app list. 已安装，在应用列表里搜“Claude 用量”。"

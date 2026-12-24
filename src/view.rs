@@ -14,10 +14,20 @@ struct Tm {
 }
 extern "C" {
     fn localtime_r(t: *const i64, out: *mut Tm) -> *mut Tm;
+    fn tzset();
 }
 
 pub fn utc_offset() -> i64 {
-    let t = crate::now() as i64;
+    offset_at(crate::now() as i64)
+}
+
+/// 重新看一眼系统时区：换了时区的话之后的 `offset_at` 才会跟着变
+pub fn reload_zone() {
+    // SAFETY: glibc 内部加锁。
+    unsafe { tzset() };
+}
+
+pub fn offset_at(t: i64) -> i64 {
     let mut tm = Tm { f: [0; 9], gmtoff: 0, zone: std::ptr::null() };
     // SAFETY: 布局与 glibc 的 struct tm 一致，两个指针都有效。
     unsafe { localtime_r(&t, &mut tm) };

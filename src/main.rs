@@ -1,5 +1,11 @@
 mod charts;
 mod codex;
+mod day;
+mod float;
+mod hole;
+mod live;
+mod look;
+mod pace;
 mod fx;
 mod gfx;
 mod json;
@@ -8,6 +14,7 @@ mod price;
 mod scan;
 mod seen;
 mod store;
+mod tags;
 mod bar;
 mod ffi;
 mod ui;
@@ -19,7 +26,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use store::Db;
 
 pub fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+    (SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) as i64 + clock_shift()) as u64
+}
+
+/// 测试用：CLAUDE_USAGE_NOW 给出启动那一刻的假时间（1970 年起的秒数）。
+/// 只在另外指定了存档目录时才认，免得假时间写进真的存档。
+pub fn clock_shift() -> i64 {
+    static SHIFT: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *SHIFT.get_or_init(|| {
+        let fake = std::env::var("CLAUDE_USAGE_NOW").ok().filter(|_| std::env::var_os("CLAUDE_USAGE_DATA").is_some());
+        let real = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) as i64;
+        fake.and_then(|v| v.parse::<i64>().ok()).map_or(0, |v| v - real)
+    })
 }
 
 fn home() -> PathBuf {
@@ -40,7 +58,7 @@ pub fn db_path() -> PathBuf {
 }
 
 /// 目录缓存各用各的：usage.dirs、usage-codex.dirs、usage-codex-old.dirs
-fn sources(db: &Path) -> [scan::Source; 3] {
+pub fn sources(db: &Path) -> [scan::Source; 3] {
     let [now, old] = codex::roots(&home());
     [(root(), "usage.dirs", false), (now, "usage-codex.dirs", true), (old, "usage-codex-old.dirs", true)]
         .map(|(root, cache, codex)| scan::Source { root, cache: db.with_file_name(cache), codex })
@@ -65,6 +83,14 @@ pub fn load() -> Result<Saved, String> {
 /// 读存档、扫新增、写回。读取位置和去重编号用完就丢，不留在内存里。
 /// 给了提前读好的存档、文件又没被别的进程改过，就不再读一遍。
 pub fn refresh(saved: Option<Saved>) -> Result<Db, String> {
+    let mut db = refresh_keep(saved)?;
+    db.files = Default::default();
+    db.seen = Default::default();
+    Ok(db)
+}
+
+/// 同上，但读取位置和去重编号留着
+pub fn refresh_keep(saved: Option<Saved>) -> Result<Db, String> {
     let path = db_path();
     let lock = scan::lock(&path.with_extension("lock"))?;
     let mut db = match saved {
@@ -75,8 +101,6 @@ pub fn refresh(saved: Option<Saved>) -> Result<Db, String> {
     if lock.is_some() && scan::update_all(&sources(&path), &mut db, now)? {
         db.save(&path, now, view::utc_offset())?;
     }
-    db.files = Default::default();
-    db.seen = Default::default();
     Ok(db)
 }
 
@@ -109,9 +133,11 @@ fn main() {
             Ok(())
         }
         Some("--text") => print_text(),
+        Some("--float") => float::run(args.iter().any(|a| a == "--stats")),
+        Some("--float-check") => live::check(),
         Some("--bench") => ui::bench(&args[1..]),
         Some("--png") if args.len() >= 2 => ui::png(&args[1..]),
-        _ => Err(lang::tr("用法：claude-usage [--text]", "Usage: claude-usage [--text]").into()),
+        _ => Err(lang::tr("用法：claude-usage [--text | --float [--stats]]", "Usage: claude-usage [--text | --float [--stats]]").into()),
     };
     if let Err(e) = r {
         eprintln!("{e}");

@@ -66,6 +66,7 @@ impl Usage {
 #[derive(Default)]
 struct Session {
     model: String,
+    cwd: String,
     /// 见过 `token_usage_record` 就只认它，不再看 `token_count`
     exact: bool,
     out: Vec<Found>,
@@ -91,8 +92,10 @@ impl Session {
         match kind {
             b"turn_context" => {
                 json::fields(body, |k, v| {
-                    if k == b"model" {
-                        self.model = String::from_utf8_lossy(json::text(v)).into_owned();
+                    match k {
+                        b"model" => self.model = String::from_utf8_lossy(json::text(v)).into_owned(),
+                        b"cwd" => self.cwd = json::string(v),
+                        _ => {}
                     }
                 });
             }
@@ -151,12 +154,45 @@ pub fn read(p: &Path) -> io::Result<Vec<Found>> {
     lines(f)
 }
 
-fn lines(mut f: impl Read) -> io::Result<Vec<Found>> {
+fn lines(f: impl Read) -> io::Result<Vec<Found>> {
     let mut s = Session::default();
+    more(f, &mut s)?;
+    Ok(s.out)
+}
+
+/// 接着读一个还在长的会话文件：记着型号和读到哪里，不用每次从头来
+#[derive(Default)]
+pub struct Follow {
+    s: Session,
+    at: u64,
+}
+impl Follow {
+    pub fn more(&mut self, p: &Path) -> io::Result<Vec<Found>> {
+        if p.extension().is_some_and(|x| x == "zst") {
+            return read(p);
+        }
+        let mut f = File::open(p)?;
+        if f.metadata()?.len() < self.at {
+            *self = Follow::default();
+        }
+        io::Seek::seek(&mut f, io::SeekFrom::Start(self.at))?;
+        self.at += more(f, &mut self.s)?;
+        Ok(std::mem::take(&mut self.s.out))
+    }
+    pub fn cwd(&self) -> &str {
+        &self.s.cwd
+    }
+}
+
+/// 返回读过的整行一共多少字节
+fn more(mut f: impl Read, s: &mut Session) -> io::Result<u64> {
+    let mut done = 0;
     let (mut buf, mut len, mut skip) = (vec![0; 1 << 18], 0, false);
+    let mut lost = 0; // 太长丢掉的部分
     loop {
         if len == buf.len() {
             if len >= LINE_MAX {
+                lost += len as u64;
                 (len, skip) = (0, true); // 这一行太长，丢到换行为止
             } else {
                 buf.resize(len * 2, 0);
@@ -164,7 +200,7 @@ fn lines(mut f: impl Read) -> io::Result<Vec<Found>> {
         }
         let n = f.read(&mut buf[len..])?;
         if n == 0 {
-            return Ok(s.out); // 没有换行的尾巴是还没写完的行，下次再说
+            return Ok(done); // 没有换行的尾巴是还没写完的行，下次再说
         }
         len += n;
         let mut at = 0;
@@ -173,6 +209,7 @@ fn lines(mut f: impl Read) -> io::Result<Vec<Found>> {
                 s.line(&buf[at..at + i]);
             }
             at += i + 1;
+            done += i as u64 + 1 + std::mem::take(&mut lost);
         }
         buf.copy_within(at..len, 0);
         len -= at;

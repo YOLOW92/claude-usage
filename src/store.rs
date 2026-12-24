@@ -461,7 +461,7 @@ mod tests {
         assert!(new.rows.contains_key(&Key { hour: HOUR, model: 1, flags: price::LONG }));
         known(&mut new, 0..20_000);
         // 一条消息也没有新增用量，只知道计过
-        assert!(matches!(new.seen.find(msg(3, 0).key()), Ok(Known::Counted)));
+        assert!(matches!(new.seen.find(msg(3, 0).key()), Ok(Known::Counted(_))));
         new.save(&p, NOW, TOKYO).unwrap();
         assert_eq!(&fs::read(&p).unwrap()[..8], MAGIC);
         assert_eq!(&fs::read(bak(&p)).unwrap()[..8], MAGIC_V1);
@@ -498,7 +498,7 @@ mod tests {
         known(&mut b, 0..n + 10);
         // 48 小时内的留着用量，更早的只留编号
         assert!(matches!(b.seen.find(msg(1, 0).key()), Ok(Known::With(m)) if m == msg(1, HOUR - 1)));
-        assert!(matches!(b.seen.find(msg(59, 0).key()), Ok(Known::Counted)));
+        assert!(matches!(b.seen.find(msg(59, 0).key()), Ok(Known::Counted(_))));
         // 换两次之后，最早那份没人引用了
         for k in 1..3 {
             add(&mut a, n * k + 10..n * (k + 1) + 10, |_| 2);

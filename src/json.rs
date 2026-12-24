@@ -112,6 +112,32 @@ pub fn text(v: &[u8]) -> &[u8] {
     if v.len() >= 2 && v[0] == b'"' { &v[1..v.len() - 1] } else { b"" }
 }
 
+/// 字符串值，解掉转义；残缺的转义原样跳过
+pub fn string(v: &[u8]) -> String {
+    let s = String::from_utf8_lossy(text(v));
+    if !s.contains('\\') {
+        return s.into_owned();
+    }
+    let (mut units, mut it) = (Vec::<u16>::with_capacity(s.len()), s.chars());
+    while let Some(mut c) = it.next() {
+        if c == '\\' {
+            c = match it.next() {
+                Some('u') => {
+                    if let Some(u) = it.as_str().get(..4).and_then(|h| u16::from_str_radix(h, 16).ok()) {
+                        units.push(u); // 表情符号是连着的两个，最后一起拼
+                        it = it.as_str()[4..].chars();
+                    }
+                    continue;
+                }
+                Some('n' | 't' | 'r') | None => ' ',
+                Some(c) => c,
+            };
+        }
+        units.extend_from_slice(c.encode_utf16(&mut [0; 2]));
+    }
+    String::from_utf16_lossy(&units)
+}
+
 /// 非负整数；null、小数部分等一律按能读到的整数部分算。
 pub fn num(v: &[u8]) -> u64 {
     v.iter().take_while(|c| c.is_ascii_digit()).fold(0u64, |a, c| a.saturating_mul(10).saturating_add((c - b'0') as u64))
@@ -163,6 +189,13 @@ mod tests {
         assert_eq!(&s[i..], b"tail");
         assert_eq!(seen, [(&b"a"[..], &b"1"[..]), (b"x", b"\"}\""), (b"y", b"[2]"), (b"z", b"3")]);
         assert!(object(s, &mut 0, |_, _| None).is_none());
+    }
+
+    #[test]
+    fn escapes() {
+        let s = |v: &str| string(v.as_bytes());
+        assert_eq!(s(r#""a\"b\\c\n\u4e2d\ud83d\ude00 文""#), "a\"b\\c 中😀 文");
+        assert_eq!((s("null"), s(r#""\u12""#), s(r#""\u中文字""#)), (String::new(), "12".into(), "中文字".into()));
     }
 
     #[test]

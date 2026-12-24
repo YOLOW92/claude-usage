@@ -33,7 +33,9 @@ struct Statx {
     _c: [u64; 6],
     ctime: u64,
     ctime_ns: u32,
-    _d: [u32; 7],
+    _p: u32,
+    mtime: i64,
+    _d: [u32; 4],
     dev: [u32; 2],
     _e: [u64; 14],
 }
@@ -90,12 +92,22 @@ pub struct Walk<'a> {
     pub known: usize,
     /// 大小和已读位置不同的文件
     pub todo: Vec<Todo>,
+    /// `since` 之后改过的文件
+    pub recent: Vec<Recent>,
+}
+
+pub struct Recent {
+    pub path: PathBuf,
+    pub key: u64,
+    pub size: u64,
+    pub mtime: i64,
 }
 
 struct Walker<'a> {
     root: &'a Path,
     fd: File,
     now: u64,
+    since: i64,
     files: &'a Files,
     old: Vec<Dir<'a>>,
     /// `old` 里的路径，有目录变动时才建
@@ -104,11 +116,16 @@ struct Walker<'a> {
 
 /// `cache` 是上次 `Walk::cache` 的内容，没有就给空的。根目录打不开返回 None。
 pub fn walk<'a>(root: &'a Path, cache: &'a [u8], files: &'a Files, now: u64) -> Option<Walk<'a>> {
+    walk_since(root, cache, files, now, i64::MAX)
+}
+
+/// 顺便列出 `since` 秒以来改过的文件
+pub fn walk_since<'a>(root: &'a Path, cache: &'a [u8], files: &'a Files, now: u64, since: i64) -> Option<Walk<'a>> {
     let fd = File::open(root).ok()?;
     let (listed, old) = parse(root, cache, now)
         .unwrap_or_else(|| (now, vec![Dir::default()]));
-    let w = Walker { root, fd, now, files, paths: OnceLock::new(), old };
-    let empty = || Walk { dirs: Vec::new(), listed, changed: false, found: 0, known: 0, todo: Vec::new() };
+    let w = Walker { root, fd, now, since, files, paths: OnceLock::new(), old };
+    let empty = || Walk { dirs: Vec::new(), listed, changed: false, found: 0, known: 0, todo: Vec::new(), recent: Vec::new() };
     let all = Mutex::new(empty());
     let at = AtomicUsize::new(0);
     let work = || {
@@ -122,6 +139,7 @@ pub fn walk<'a>(root: &'a Path, cache: &'a [u8], files: &'a Files, now: u64) -> 
         let mut all = all.lock().unwrap();
         all.dirs.append(&mut part.dirs);
         all.todo.append(&mut part.todo);
+        all.recent.append(&mut part.recent);
         all.changed |= part.changed;
         all.found += part.found;
         all.known += part.known;
@@ -165,6 +183,9 @@ impl<'a> Walker<'a> {
             out.found += 1;
             out.known += old.is_some() as usize;
             let old = old.copied().unwrap_or(0);
+            if st.mtime >= self.since {
+                out.recent.push(Recent { path: self.full(&d.path).join(OsStr::from_bytes(name)), key, size: st.size, mtime: st.mtime });
+            }
             if st.size != old {
                 out.todo.push(Todo { path: self.full(&d.path).join(OsStr::from_bytes(name)), key, old, size: st.size });
             }
@@ -211,6 +232,11 @@ fn signature(s: &Statx) -> u64 {
 impl Walk<'_> {
     pub fn keys(&self) -> impl Iterator<Item = u64> + '_ {
         self.dirs.iter().flat_map(|d| entries(&d.files)).map(|e| e.0)
+    }
+
+    /// 所有目录，相对根目录；根目录是空
+    pub fn dirs(&self) -> impl Iterator<Item = &[u8]> + '_ {
+        self.dirs.iter().map(|d| &d.path[..])
     }
 
     /// 该写回的缓存内容；没变就是 None

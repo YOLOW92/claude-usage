@@ -37,6 +37,12 @@ impl Msg {
         self.t.map(u64::from)
     }
 
+    /// 同一条消息又见到一次：取更完整的用量、更早的时间，与先后次序无关
+    pub fn fuller(self, new: Msg) -> Msg {
+        let best = if new.total() > self.total() { new } else { self };
+        Msg { hour: self.hour.min(new.hour), ..best }
+    }
+
     /// 去重编号：高 48 位哈希，低 16 位日期
     fn dated(&self) -> u64 {
         self.id & !0xffff | (self.hour / 24) as u64 & 0xffff
@@ -71,8 +77,8 @@ pub struct Seen {
 
 pub enum Known {
     No,
-    /// 计过，但用量已经不留了
-    Counted,
+    /// 计过，但用量已经不留了；是哪个 UTC 日的（1970 年起，低 16 位）
+    Counted(u32),
     With(Msg),
 }
 
@@ -82,16 +88,23 @@ impl Seen {
         self.recent.len() + self.base.as_ref().map_or(0, |b| b.ids.n)
     }
 
+    /// `since` 小时起的每条消息和已计的用量
+    pub fn since(&self, since: u32) -> Result<Vec<Msg>, String> {
+        let mut v = self.base.as_ref().map_or(Ok(Vec::new()), Base::all_msgs)?;
+        v.retain(|m| self.recent.binary_search_by_key(&m.key(), Msg::key).is_err());
+        v.extend(&self.recent);
+        v.retain(|m| m.hour >= since);
+        Ok(v)
+    }
+
     pub fn find(&mut self, key: u64) -> Result<Known, String> {
         if let Ok(i) = self.recent.binary_search_by_key(&key, Msg::key) {
             let m = self.recent[i];
-            return Ok(if m.total() == 0 { Known::Counted } else { Known::With(m) });
+            return Ok(if m.total() == 0 { Known::Counted(m.hour / 24 & 0xffff) } else { Known::With(m) });
         }
         let Some(b) = &mut self.base else { return Ok(Known::No) };
-        if b.ids.find(&b.path, key)?.is_none() {
-            return Ok(Known::No);
-        }
-        Ok(b.msgs.find(&b.path, key)?.map_or(Known::Counted, |r| Known::With(Msg::from_bytes(r))))
+        let Some(id) = b.ids.find(&b.path, key)?.map(word) else { return Ok(Known::No) };
+        Ok(b.msgs.find(&b.path, key)?.map_or(Known::Counted((id & 0xffff) as u32), |r| Known::With(Msg::from_bytes(r))))
     }
 
     /// 把 `recent` 并进新的一份 base 并落盘：清掉早于 `cutoff` 日的编号，只留 `since` 小时起的用量。

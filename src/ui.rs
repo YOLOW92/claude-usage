@@ -1231,7 +1231,7 @@ unsafe extern "C" fn on_activate(app: P, _: P) {
 
 /// GIO 会把系统里的扩展模块（代理、TLS、网络文件系统）连同几十个依赖库一起载入；
 /// 这里只用得到 dconf（系统主题和字体存在里面），单独载入它，其余跳过。
-fn only_dconf() {
+pub fn only_dconf() {
     let dirs = ["/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu", "/usr/lib64", "/usr/lib"];
     let Some(so) = dirs.iter().map(|d| format!("{d}/gio/modules/libdconfsettings.so")).find(|p| std::path::Path::new(p).exists()) else {
         return; // 位置不认识就照常全部载入

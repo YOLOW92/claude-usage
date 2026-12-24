@@ -2,13 +2,27 @@
 
 English | [简体中文](README.zh-CN.md)
 
-See how many tokens Claude Code and Codex used, by model, and what that would cost at API list prices. A tiny native Linux window that reads local session logs and makes no network requests.
+See how many tokens Claude Code and Codex used, and what that would cost at API list prices. A black hole that floats on your Linux desktop and feeds on your sessions in real time, plus a full window for history. It reads local session logs and makes no network requests.
+
+![A black hole grows as sessions feed it](docs/float.webp)
+
+## The floating black hole
+
+- **The black hole is today.** It starts each day as a dot and grows with your usage, measured against your recent daily average. At midnight it collapses into a small star, and the last six days stay in a row below.
+- **Each ring is a session**, as wide as its share of today's cost. The hue shows the model.
+- **Each star is a running session** in orbit. A ribbon of gas connects it to the hole, and flares when a reply lands. The label is output speed in tokens per second.
+- **Each planet is a running subagent**, circling the star of its session.
+- **Light bends.** Stars that pass behind the hole stretch into arcs and rings. The lensing is computed from the Schwarzschild metric. It bends the drawn star field, not your real desktop.
+
+Drag to move it, hover for details, double-click for the full window, right-click for size, lock and quit. Clicks pass through the transparent parts.
+
+It runs through X11 (XWayland on Wayland desktops), because native Wayland windows cannot place themselves or stay on top. Without X11, the full window opens instead. Subagents and running status come from Claude Code only.
+
+## The full window
 
 ![The five charts morphing into each other](docs/morph.webp)
 
 (Images use synthetic data.)
-
-## What it does
 
 - **Five charts**: bars, river, calendar, clock, and a flow from model to token type. Switching charts sends 20,000 particles from the old shape to the new one.
 - **Claude Code and Codex**: together or one at a time. The switch appears once both have usage.
@@ -21,16 +35,19 @@ See how many tokens Claude Code and Codex used, by model, and what that would co
 
 ## Performance
 
-A 16-core Linux PC, a window of about 1000×800, measured on a virtual display with Claude Code logs:
+A 16-core Linux PC, with Claude Code logs. The full window was measured at about 1000×800 on a virtual display:
 
 | | |
 |---|---|
-| Launch to numbers on screen | about 120 ms |
+| Black hole, one frame (560×380, one thread, no GPU) | about 1.5 ms, 49 fps on a 144 Hz screen |
+| Black hole while sessions run | about 8–11% of one core |
+| Black hole when nothing runs | no CPU use, no wakeups |
+| Full window, launch to numbers on screen | about 120 ms |
 | One animation frame (20,000 particles, one thread, no GPU) | about 0.7 ms |
 | Checking for new usage (5,400 files, 15 GB) | about 3 ms |
 | First read of 15 GB | about 6 s |
 | Idle window | no CPU use, no timer wakeups |
-| Private memory | 24–30 MB |
+| Private memory, each window | 24–30 MB |
 
 Static parts are drawn once, and each frame repaints only what moved. Particles are written straight to pixels, with AVX2 when available and a portable path otherwise. There are no third-party Rust dependencies.
 
@@ -48,10 +65,12 @@ cd claude-usage
 ./install.sh
 ```
 
-It installs to `~/.local` without sudo. Look for "Claude Usage" in your app list, or use the terminal:
+It installs to `~/.local` without sudo. Open "Claude Usage" from your app list to get the black hole. Open it again for the full window. It does not start at login. From a terminal:
 
 ```sh
-claude-usage --text
+claude-usage --float   # the black hole
+claude-usage           # the full window
+claude-usage --text    # a table
 ```
 
 ## How it counts
