@@ -35,14 +35,14 @@ const INC: (f32, f32, f64) = (72.0 * PI / 180.0, 5.5 * PI / 180.0, 46.0);
 const ROLL: (f32, f32, f64) = (-0.08, 0.045, 71.0);
 const EYE: f32 = 68.0; // 近大远小用的相机距离
 const SPIN: f32 = 6.5; // 盘面角速度 SPIN·r^-1.5
-const ORBIT: f32 = 10.5; // 恒星角速度 ORBIT·r^-1.5：里圈十几秒一圈，外圈一分钟
+const ORBIT: f32 = 10.5; // 恒星角速度 ORBIT·r^-1.5
 const WIDE: f32 = 2.05; // 恒星轨道左右拉长多少；越靠近盘越圆
-const SINK: f32 = 2.7; // 恒星从失稳到流干用多少秒
-const DRY: f32 = 1.3; // 之后气流的尾巴走完用多少秒
+const SINK: f32 = 4.5; // 恒星从失稳到流干用多少秒
+const DRY: f32 = 2.0; // 之后气流的尾巴走完用多少秒
 const EBB: f32 = 0.72; // 掉到这时恒星快没了，气流的尾巴开始收尖
-const NO_RETURN: f32 = 0.9; // 过了这么多秒就拉不回来了，会话再跑起来算新的一颗
-const PLUNGE: f32 = 1.5; // 行星掉进恒星用多少秒
-const COME: f32 = 4.2; // 新恒星从画面外飞来、被捕获到自己的轨道上用多少秒
+const NO_RETURN: f32 = 1.4; // 过了这么多秒就拉不回来了，会话再跑起来算新的一颗
+const PLUNGE: f32 = 2.4; // 行星掉进恒星用多少秒
+const COME: f32 = 7.0; // 新恒星从画面外飞来、被捕获到自己的轨道上用多少秒
 const SWING: f32 = 3.7; // 被捕获时绕着黑洞甩过多少弧度
 const SKY: f32 = 22.0; // 背景星点在黑洞后方多远
 
@@ -167,7 +167,7 @@ impl Hole {
             // 左右轮流从画面外飞来，甩过 `SWING` 之后落在 `phase`；一次来很多颗时一颗接一颗
             let side = if slot % 2 == 0 { 0.25 } else { 0.75 };
             let phase = (side + 0.05 * (slot as f64 * 0.618).fract()) * std::f64::consts::TAU + SWING as f64;
-            let come = -0.3 * self.bodies.iter().filter(|b| b.come <= 0.0).count() as f32;
+            let come = -0.5 * self.bodies.iter().filter(|b| b.come <= 0.0).count() as f32;
             self.bodies.push(Body {
                 id: n.id, rgb, size: (size, size), ring: n.ring, slot, phase, come, from: if slot % 4 < 2 { 1.0 } else { -1.0 }, life: 1.0, gone: false, lost: false, idle: n.idle, fall: 0.0, awake: if n.idle { 0.0 } else { 1.0 }, link: (0.0, 0.0), flare: (0.0, 0.0),
                 tank: 0.0, pipe: Pipe::default(), glow: 0.0,
@@ -307,7 +307,7 @@ fn ease(v: &mut (f32, f32), dt: f32, tau: f32, snap: f32) -> bool {
 // ───────────────────────────── 时间和状态 ─────────────────────────────
 const HIST: usize = 192; // 每颗恒星流量的历史，决定气流各处和波纹各处现在有多亮
 const TICK: f32 = 1.0 / 40.0;
-const FALL: f32 = 1.7; // 气流从恒星到盘里走多少秒
+const FALL: f32 = 2.4; // 气流从恒星到盘里走多少秒
 const WAVE: f32 = 3.0; // 波纹往里传的速度
 
 #[derive(Default)]
@@ -555,7 +555,7 @@ impl Hole {
                 (m.life, m.fall) = ((m.life + dt / 1.3).min(1.0), (m.fall - dt).max(0.0));
             }
             // 越往里转得越快
-            let turn = TAU / MOON_PERIOD[MOON_SLOTS[m.slot].0] * (c.speed.sqrt() * (1.0 - m.fall)) + 9.0 * m.fall * (0.25 + 0.75 * m.fall);
+            let turn = TAU / MOON_PERIOD[MOON_SLOTS[m.slot].0] * (c.speed * (1.0 - m.fall)) + 5.6 * m.fall * (0.25 + 0.75 * m.fall);
             m.phase = (m.phase + (turn * dt) as f64) % std::f64::consts::TAU;
             m.pipe.step(m.tank, dt, 0.07, c, ticks);
             m.tank *= (-dt / 0.32).exp();
@@ -574,7 +574,7 @@ impl Hole {
             b.come = (b.come + dt).min(COME);
             let q = (b.fall / SINK).min(1.0);
             let r = ORBITS[b.slot].0;
-            b.phase = (b.phase + ((ORBIT * r.powf(-1.5) * c.speed + 2.6 * q * q) * dt) as f64) % std::f64::consts::TAU;
+            b.phase = (b.phase + ((ORBIT * r.powf(-1.5) * c.speed + 1.6 * q * q) * dt) as f64) % std::f64::consts::TAU;
             // 流干之前一直往外涌
             if q < 1.0 { b.tank = b.tank.max(1.7 * smooth(0.18, 0.45, q)); }
             let mut lit = (b.awake, if b.idle && b.fall == 0.0 { 0.0 } else { 1.0 });
@@ -780,7 +780,7 @@ impl Hole {
                 let mut old = Node::default();
                 for i in 0..14 {
                     let q = i as f32 / 13.0;
-                    let (r, a, high) = b.fly(edge, 0.55 * q);
+                    let (r, a, high) = b.fly(edge, 0.9 * q);
                     let mut p = spot(r, a, 1.0);
                     p[2] += high;
                     let (px, py, pd, _) = project(p);
@@ -2710,7 +2710,7 @@ mod tests {
             assert!(o.bodies[1..].iter().all(|b| far(b) > SPAN && b.tied() == 0.0));
             assert!(o.bodies[3].come < o.bodies[2].come && o.bodies[2].come < o.bodies[1].come);
             let mut old: Vec<(f32, f32)> = Vec::new();
-            for f in 0..260 {
+            for f in 0..480 {
                 o.frame(1.0 / 48.0, 1.0, &mut p);
                 let now: Vec<_> = o.scene.suns.iter().map(|s| (s.x, s.y)).collect();
                 for (a, b) in now.iter().zip(&old) { assert!(len(a.0 - b.0, a.1 - b.1) < 1.6, "第 {f} 帧跳了 {a:?} {b:?}"); }
@@ -2721,7 +2721,7 @@ mod tests {
             o.set_stars(&(0..6).map(|i| Star { id: i, ..stars(1)[0] }).collect::<Vec<_>>());
             for _ in 0..60 { o.frame(1.0 / 48.0, 1.0, &mut p); }
             o.set_stars(&stars(4));
-            for _ in 0..620 { o.frame(1.0 / 48.0, 0.0, &mut p); }
+            for _ in 0..900 { o.frame(1.0 / 48.0, 0.0, &mut p); }
             assert_eq!(o.bodies.len(), 4);
         }
     }
@@ -2736,13 +2736,13 @@ mod tests {
             for _ in 0..240 { o.frame(1.0 / 48.0, 1.0, &mut p); }
             o.set_planets(&[Planet { id: 10, star: 1, rgb: 0xff7a2e, size: 1.0 }]);
             let mut flare = 0.0f32;
-            for _ in 0..90 { o.frame(1.0 / 48.0, 1.0, &mut p); flare = flare.max(o.bodies[0].flare.0); }
+            for _ in 0..140 { o.frame(1.0 / 48.0, 1.0, &mut p); flare = flare.max(o.bodies[0].flare.0); }
             assert!(o.moons.len() == 1 && flare > 0.5, "{flare}");
             let keep = stars(3);
             o.set_stars(&keep[..1]);
             let edge = (R_OUT - 0.2) * size;
             let (mut last, mut top) = (f32::MAX, 0.0f32);
-            for f in 0..600 {
+            for f in 0..860 {
                 o.frame(1.0 / 48.0, 0.0, &mut p); // 别的都停了也照样吸完
                 if let Some(b) = o.bodies.iter().find(|b| b.id == 1) { let r = b.sink(edge).0; assert!(r <= last, "第 {f} 帧往外飘了"); last = r; }
                 assert!(o.scene.suns.iter().all(|s| s.x.is_finite() && s.y.is_finite()) && tied(&o) == 1);

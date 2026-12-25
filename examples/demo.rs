@@ -41,7 +41,7 @@ fn main() {
         }
         for (k, &(id, idle)) in st.iter().enumerate() { if !idle { o.set_rate(id, [120.0, 70.0, 160.0, 95.0][k % 4]); if f % (fps as usize * 3) == k * 17 % (fps as usize * 3) { o.feed(id, 0.55); } } else { o.set_rate(id, 0.0); } }
         let c = std::time::Instant::now();
-        o.frame(1.0 / fps, 1.0, &mut p);
+        o.frame(1.0 / fps, 0.4, &mut p);
         if f >= warm { took.push(c.elapsed().as_secs_f32() * 1e3); }
         if a[4] != "-" && f >= warm && (f - warm) % every == 0 {
             // 深色桌面底，预乘混合

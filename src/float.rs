@@ -84,6 +84,8 @@ const SIZES: [f64; 3] = [0.7, 1.0, 1.35];
 const ROLL: f64 = 0.7;
 /// 有会话在跑时，底下的速率隔这么久重算一次
 const RETITLE: Duration = Duration::from_secs(3);
+/// 整个画面转多快：里圈约 45 秒一圈，外圈约两分钟。忙不忙看带子亮不亮，不靠转得快
+const PACE: f32 = 0.4;
 /// 在回答、但还没量到过速率时，带子按这么快动
 const GUESS: f32 = 100.0;
 /// 不透明度超过这个才算有内容
@@ -213,7 +215,6 @@ struct F {
     /// 第几次建引擎；改了大小以后，旧的晚到了不要
     gen: u32,
     speed: f32,
-    heat: f32,
     line: Roll,
     meter: Meter,
     titled: Option<Instant>,
@@ -476,9 +477,7 @@ impl F {
         fed.retain(|id, usd| {
             let on = stars.iter().any(|s| s.id == *id) || planets.iter().any(|p| p.id == *id);
             if on {
-                let p = look::power(*usd);
-                h.feed(*id, p);
-                self.heat = (self.heat + p * 0.4).min(1.0);
+                h.feed(*id, look::power(*usd));
             }
             !on
         });
@@ -540,8 +539,7 @@ impl F {
         self.last = Some(now);
         self.stats.since.get_or_insert(now);
         self.stats.frames += 1;
-        let goal = if !self.busy() { 0.0 } else { 1.0 + self.heat.min(1.0) };
-        self.heat *= (-dt as f32 / 3.0).exp();
+        let goal = if !self.busy() { 0.0 } else { PACE };
         self.speed += (goal - self.speed) * (1.0 - (-dt as f32 * 2.5).exp());
         if goal == 0.0 && self.speed < 0.02 {
             self.speed = 0.0;
