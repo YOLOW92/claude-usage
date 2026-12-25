@@ -3,7 +3,8 @@
 //! cargo run --release --example demo -- <scene> <frames> <fps> <out dir | -> [keep every Nth]
 //!
 //! Scenes: `calm`, `story`, or one event at 1 s: `x2` closes session 2, `i1` lets it wait, `p12` ends subagent 12.
-//! Environment: `Z` scale, `SIZE` of the hole, `N` stars, `NP` no planets. Frames are raw RGB on a dark desktop color.
+//! Environment: `Z` scale, `SIZE` of the hole, `N` stars, `NP` no planets, `EARLY` speed before the first frame
+//! (3.5 starts with the camera on its way up). Frames are raw RGB on a dark desktop color.
 #[path = "../src/hole.rs"]
 #[allow(dead_code)]
 mod hole;
@@ -23,11 +24,12 @@ fn main() {
     let (mut st, mut pl) = ((0..std::env::var("N").map_or(4, |v| v.parse().unwrap())).map(|i| (i as u64, false)).collect::<Vec<_>>(), if std::env::var("NP").is_ok() { vec![] } else { vec![(10u64, 0u64), (11, 0), (12, 2), (13, 2), (14, 2)] });
     let mut events: Vec<(f32, &str)> = match a[1].as_str() {
         "new" => vec![(0.5, "n4"), (4.5, "n5")],
-        "story" => vec![(1.0, "n4"), (5.5, "p12"), (6.5, "i1"), (9.0, "x2"), (12.0, "n5"), (14.0, "w1"), (16.0, "p10")],
+        "story" => vec![(0.5, "n4"), (8.0, "p12"), (9.5, "i1"), (11.5, "x2"), (18.5, "w1"), (20.0, "p10")],
         "busy" | "calm" => vec![],
         s => vec![(1.0, s)],
     };
     let warm = 6 * fps as usize;
+    let early: f32 = std::env::var("EARLY").map_or(0.4, |v| v.parse().unwrap());
     let set = |o: &mut Hole, st: &[(u64, bool)], pl: &[(u64, u64)]| { o.set_stars(&stars(st)); o.set_planets(&pl.iter().map(|&(id, star)| Planet { id, star, rgb: if id % 2 == 0 { 0xff7a2e } else { 0x46b4ff }, size: 0.7 + 0.3 * (id % 3) as f32 }).collect::<Vec<_>>()); };
     set(&mut o, &st, &pl);
     let mut took = Vec::new();
@@ -41,7 +43,7 @@ fn main() {
         }
         for (k, &(id, idle)) in st.iter().enumerate() { if !idle { o.set_rate(id, [120.0, 70.0, 160.0, 95.0][k % 4]); if f % (fps as usize * 3) == k * 17 % (fps as usize * 3) { o.feed(id, 0.55); } } else { o.set_rate(id, 0.0); } }
         let c = std::time::Instant::now();
-        o.frame(1.0 / fps, 0.4, &mut p);
+        o.frame(1.0 / fps, if f < warm { early } else { 0.4 }, &mut p);
         if f >= warm { took.push(c.elapsed().as_secs_f32() * 1e3); }
         if a[4] != "-" && f >= warm && (f - warm) % every == 0 {
             // 深色桌面底，预乘混合

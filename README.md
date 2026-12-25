@@ -15,6 +15,7 @@ See how many tokens Claude Code and Codex used, and what that would cost at API 
 - **A dim star is waiting for you.** When a session finishes its reply, its ribbon drains away and the star dims. It lights up again when you answer.
 - **Closed sessions are swallowed.** The star is stretched, torn into a stream and wound into the disk. This also happens after about 10 minutes of waiting.
 - **Each planet is a running subagent**, circling the star of its session. When the subagent finishes, the planet spirals into that star, and the flash travels down the ribbon.
+- **It has depth.** The camera slowly drifts up and down. Near stars are larger and brighter, far ones smaller, dimmer and cooler.
 - **Light bends.** Stars that pass behind the hole stretch into arcs and rings. The lensing is computed from the Schwarzschild metric. It bends the drawn star field, not your real desktop.
 
 Drag to move it, hover for details, double-click for the full window, right-click for size, lock and quit. The "Black hole" button in the full window shows or hides it. Clicks pass through the transparent parts.
