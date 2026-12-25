@@ -4,17 +4,19 @@ English | [简体中文](README.zh-CN.md)
 
 See how many tokens Claude Code and Codex used, and what that would cost at API list prices. A black hole that floats on your Linux desktop and feeds on your sessions in real time, plus a full window for history. It reads local session logs and makes no network requests.
 
-![A black hole grows as sessions feed it](docs/float.webp)
+![Stars feed a black hole; finished ones are torn apart and swallowed](docs/float.webp)
 
 ## The floating black hole
 
 - **The black hole is today.** It starts each day as a dot and grows with your usage, measured against your recent daily average. At midnight it collapses into a small star, and the last six days stay in a row below.
 - **Each ring is a session**, as wide as its share of today's cost. The hue shows the model.
 - **Each star is a running session** in orbit. A ribbon of gas connects it to the hole, and flares when a reply lands. The label is output speed in tokens per second.
-- **Each planet is a running subagent**, circling the star of its session.
+- **A dim star is waiting for you.** When a session finishes its reply, its ribbon drains away and the star dims. It lights up again when you answer.
+- **Closed sessions are swallowed.** The star is stretched, torn into a stream and wound into the disk. This also happens after about 10 minutes of waiting.
+- **Each planet is a running subagent**, circling the star of its session. When the subagent finishes, the planet spirals into that star, and the flash travels down the ribbon.
 - **Light bends.** Stars that pass behind the hole stretch into arcs and rings. The lensing is computed from the Schwarzschild metric. It bends the drawn star field, not your real desktop.
 
-Drag to move it, hover for details, double-click for the full window, right-click for size, lock and quit. Clicks pass through the transparent parts.
+Drag to move it, hover for details, double-click for the full window, right-click for size, lock and quit. The "Black hole" button in the full window shows or hides it. Clicks pass through the transparent parts.
 
 It runs through X11 (XWayland on Wayland desktops), because native Wayland windows cannot place themselves or stay on top. Without X11, the full window opens instead. Subagents and running status come from Claude Code only.
 
@@ -39,15 +41,16 @@ A 16-core Linux PC, with Claude Code logs. The full window was measured at about
 
 | | |
 |---|---|
-| Black hole, one frame (560×380, one thread, no GPU) | about 1.5 ms, 49 fps on a 144 Hz screen |
-| Black hole while sessions run | about 8–11% of one core |
-| Black hole when nothing runs | no CPU use, no wakeups |
+| Black hole, one frame (760×330, 2 sessions, one thread, no GPU) | about 1.8 ms |
+| Same, large size (1026×446) with 8 sessions at once | about 5 ms |
+| Frame rate on a 144 Hz screen | 48 fps |
+| Black hole when nothing runs, or all sessions wait | no CPU use, no wakeups |
 | Full window, launch to numbers on screen | about 120 ms |
 | One animation frame (20,000 particles, one thread, no GPU) | about 0.7 ms |
 | Checking for new usage (5,400 files, 15 GB) | about 3 ms |
 | First read of 15 GB | about 6 s |
 | Idle window | no CPU use, no timer wakeups |
-| Private memory, each window | 24–30 MB |
+| Private memory, each window | 24–33 MB |
 
 Static parts are drawn once, and each frame repaints only what moved. Particles are written straight to pixels, with AVX2 when available and a portable path otherwise. There are no third-party Rust dependencies.
 

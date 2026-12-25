@@ -28,13 +28,18 @@ pub struct Session {
     pub born: i64,
     /// 最后一次有动静
     pub last: i64,
-    /// 从什么时候起一直在跑，0 是没在跑
+    /// 从什么时候起一直在画面上（在跑，或者答完了在等人），0 是不在
     pub run: i64,
+    /// 答完了在等人
+    pub idle: bool,
     /// 定颜色的型号和深浅，当天不变
     pub model: u16,
     pub shade: u8,
 }
 impl Session {
+    pub fn busy(&self) -> bool {
+        self.run > 0 && !self.idle
+    }
     pub fn name(&self, off: i64) -> String {
         if !self.title.is_empty() {
             return self.title.clone();
@@ -304,7 +309,7 @@ impl Day {
         for _ in 0..r.u64()? {
             let [id, born, last, look] = [r.u64()?, r.u64()?, r.u64()?, r.u64()?];
             let model = models.get((look >> 16) as usize).copied().unwrap_or(NONE);
-            all.push(Session { id, title: text(&mut r)?, rank: look as u8, cwd: text(&mut r)?, born: born as i64, last: last as i64, run: 0, model, shade: (look >> 8) as u8 });
+            all.push(Session { id, title: text(&mut r)?, rank: look as u8, cwd: text(&mut r)?, born: born as i64, last: last as i64, run: 0, idle: false, model, shade: (look >> 8) as u8 });
         }
         let n = r.u64()? as usize;
         let own = r.take(n.checked_mul(40)?)?;

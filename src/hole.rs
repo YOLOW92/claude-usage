@@ -28,13 +28,19 @@ const R_IN: f32 = 5.2; // 盘面内缘
 const R_OUT: f32 = 11.4; // 盘面外缘
 const B_CRIT: f32 = 5.196_152; // 光子环的撞击参数 3√3
 const B_DISK: f32 = 13.2; // 盘面的像不会超出这个半径
-const SPAN: f32 = 26.5; // 画面半宽
-const ASPECT: f32 = 560.0 / 380.0; // 画布比这更扁时按高度定大小，恒星轨道不会出界
+const SPAN: f32 = 36.0; // 画面半宽
+const ASPECT: f32 = 760.0 / 330.0; // 画布比这更扁时按高度定大小，恒星轨道不会出界
 const INC: f32 = 74.0 * PI / 180.0; // 视线和盘面法线的夹角
-const ROLL: f32 = -0.20; // 整个画面歪一点
+const ROLL: f32 = -0.13; // 整个画面歪一点
 const EYE: f32 = 72.0; // 恒星近大远小用的相机距离
 const SPIN: f32 = 6.5; // 盘面角速度 SPIN·r^-1.5
 const ORBIT: f32 = 7.0; // 恒星角速度
+const WIDE: f32 = 1.42; // 恒星轨道左右拉长多少；越靠近盘越圆
+const SINK: f32 = 2.7; // 恒星从失稳到流干用多少秒
+const DRY: f32 = 1.3; // 之后气流的尾巴走完用多少秒
+const EBB: f32 = 0.72; // 掉到这时恒星快没了，气流的尾巴开始收尖
+const NO_RETURN: f32 = 0.9; // 过了这么多秒就拉不回来了，会话再跑起来算新的一颗
+const PLUNGE: f32 = 1.5; // 行星掉进恒星用多少秒
 const SKY: f32 = 22.0; // 背景星点在黑洞后方多远
 
 pub const MAX_STARS: usize = 12;
@@ -48,9 +54,10 @@ const ORBITS: [(f32, f32, f32); MAX_STARS] = [
 /// 盘面的一段，从里到外排。`joined`：和下一段属于同一个会话，中间不留暗缝
 #[derive(Clone, Copy, Debug)]
 pub struct Ring { pub share: f32, pub rgb: u32, pub joined: bool }
-/// 一颗恒星（正在跑的会话）。`size` 约 0.6–1.4，1 是标准大小；`ring` 是它的气流要汇入的那一段在 `set_rings` 里的下标
+/// 一颗恒星（正在跑的会话）。`size` 约 0.6–1.4，1 是标准大小；`ring` 是它的气流要汇入的那一段在 `set_rings` 里的下标。
+/// `idle`：答完了在等人，恒星变暗、带子收走，留在轨道上
 #[derive(Clone, Copy, Debug)]
-pub struct Star { pub id: u64, pub rgb: u32, pub size: f32, pub ring: usize }
+pub struct Star { pub id: u64, pub rgb: u32, pub size: f32, pub ring: usize, pub idle: bool }
 /// 一颗行星（正在跑的子代理），绕着 `star` 转。`size` 和恒星一样以 1 为标准
 #[derive(Clone, Copy, Debug)]
 pub struct Planet { pub id: u64, pub star: u64, pub rgb: u32, pub size: f32 }
@@ -139,12 +146,13 @@ impl Hole {
         self.quiet = 0;
     }
 
+    /// 全部恒星。不在名单里的被黑洞撕开吸进去
     pub fn set_stars(&mut self, s: &[Star]) {
         for b in &mut self.bodies { b.gone = !s.iter().any(|n| n.id == b.id); }
         for n in s {
             let (rgb, size) = (linear(n.rgb), sane(n.size, 0.25, 1.8));
-            if let Some(b) = self.bodies.iter_mut().find(|b| b.id == n.id) {
-                b.rgb = rgb; b.size.1 = size; b.ring = n.ring; b.gone = false;
+            if let Some(b) = self.bodies.iter_mut().find(|b| b.id == n.id && !b.lost) {
+                b.rgb = rgb; b.size.1 = size; b.ring = n.ring; b.gone = false; b.idle = n.idle;
                 continue;
             }
             // 轨道位置满了，先挤掉正在消失的那颗
@@ -156,14 +164,15 @@ impl Hole {
             // 从正前方偏一点开始，按黄金角错开，几颗星不会挤在一起
             let phase = (0.12 + slot as f64 * 0.381_966).fract() * std::f64::consts::TAU;
             self.bodies.push(Body {
-                id: n.id, rgb, size: (size, size), ring: n.ring, slot, phase, life: 0.0, gone: false, drift: 0.0, tank: 0.0, pipe: Pipe::default(), glow: 0.0,
+                id: n.id, rgb, size: (size, size), ring: n.ring, slot, phase, life: 0.0, gone: false, lost: false, idle: n.idle, fall: 0.0, awake: if n.idle { 0.0 } else { 1.0 }, link: (0.0, 0.0), flare: (0.0, 0.0),
+                tank: 0.0, pipe: Pipe::default(), glow: 0.0,
                 rate: (0.0, 0.0), run: 0.0, beat: 0.0, aim: 0.3, spot: 0.3, flip: false, tag: None,
             });
         }
         self.quiet = 0;
     }
 
-    /// 全部行星。新来的从恒星里甩出来，不在名单里的螺旋落回去；每颗恒星最多 8 颗，全场最多 24 颗，多出的忽略
+    /// 全部行星。新来的从恒星里甩出来，不在名单里的螺旋坠进恒星；每颗恒星最多 8 颗，全场最多 24 颗，多出的忽略
     pub fn set_planets(&mut self, p: &[Planet]) {
         for m in &mut self.moons { m.gone = !p.iter().any(|n| n.id == m.id && n.star == m.star); }
         for n in p {
@@ -177,7 +186,7 @@ impl Hole {
             if self.moons.len() >= MAX_MOONS { if let Some(i) = self.moons.iter().position(|m| m.gone) { self.moons.swap_remove(i); } else { continue; } }
             if free(&self.moons).is_none() { if let Some(i) = self.moons.iter().position(|m| m.gone && m.star == n.star) { self.moons.swap_remove(i); } }
             let Some(slot) = free(&self.moons) else { continue };
-            self.moons.push(Moon { id: n.id, star: n.star, rgb, size, slot, phase: MOON_SLOTS[slot].1 as f64, life: 0.0, gone: false, tank: 0.0, pipe: Pipe::default() });
+            self.moons.push(Moon { id: n.id, star: n.star, rgb, size, slot, phase: MOON_SLOTS[slot].1 as f64, life: 0.0, gone: false, fall: 0.0, tank: 0.0, pipe: Pipe::default() });
         }
         self.quiet = 0;
     }
@@ -185,21 +194,21 @@ impl Hole {
     /// 来了一次回复，`power` 0–1 是用量大小。`id` 是恒星：带子变粗，一股亮团流进盘里；是行星：先流到它的恒星，再顺着恒星的带子走
     pub fn feed(&mut self, id: u64, power: f32) {
         let power = sane(power, 0.0, 1.0);
-        if let Some(b) = self.bodies.iter_mut().find(|b| b.id == id) { b.tank = (b.tank + 0.10 + 0.90 * power).min(2.2); }
+        if let Some(b) = self.bodies.iter_mut().find(|b| b.id == id && !b.lost) { b.tank = (b.tank + 0.10 + 0.90 * power).min(2.2); }
         else if let Some(m) = self.moons.iter_mut().find(|m| m.id == id) { m.tank = (m.tank + 0.25 + 0.75 * power).min(1.6); }
         self.quiet = 0;
     }
 
     /// 这颗恒星最近的输出速率（token/秒），0 表示没有在流。带子上亮纹的快慢和疏密跟着它走
     pub fn set_rate(&mut self, id: u64, tok_per_s: f32) {
-        if let Some(b) = self.bodies.iter_mut().find(|b| b.id == id) {
+        if let Some(b) = self.bodies.iter_mut().find(|b| b.id == id && !b.lost) {
             let v = sane(tok_per_s, 0.0, 400.0);
             if b.rate.1 != v { b.rate.1 = v; self.quiet = 0; }
         }
     }
 
     /// 每颗恒星的带子上适合写字的地方，和刚画完的那一帧对应
-    pub fn bands(&self) -> Vec<Band> { self.bodies.iter().filter(|b| !b.gone).filter_map(|b| b.tag).collect() }
+    pub fn bands(&self) -> Vec<Band> { self.bodies.iter().filter(|b| !b.gone && !b.lost).filter_map(|b| b.tag).collect() }
 
     /// 点亮某一圈（连同和它相连的段），其余变暗
     pub fn highlight(&mut self, ring: Option<usize>) { if ring != self.lit { self.lit = ring; self.quiet = 0; } }
@@ -311,7 +320,7 @@ struct Zoom { now: f32, to: f32, aim: f32, vel: f32, bite: f32, act: Act, again:
 impl Zoom {
     const DOT: f32 = 0.018;
     fn new() -> Zoom { Zoom { now: Self::DOT, to: 1.0, aim: 1.0, vel: 0.0, bite: 0.0, act: Act::Open(0.0), again: false } }
-    fn step(&mut self, dt: f32, eaten: f32) -> bool {
+    fn step(&mut self, dt: f32, eaten: f32, gulp: f32) -> bool {
         // 刚创建、还没画过：目标直接就位，开场就是长到它
         if matches!(self.act, Act::Open(t) if t == 0.0) { (self.aim, self.vel) = (self.to, 0.0); }
         // 对数上的临界阻尼，小的时候也长得均匀
@@ -323,7 +332,7 @@ impl Zoom {
             self.aim = (goal + (e + p) * d).exp();
             self.vel = (self.vel - w * p) * d;
         }
-        let mut b = (self.bite, 0.045 * (1.0 - (-1.3 * eaten).exp()));
+        let mut b = (self.bite, 0.045 * (1.0 - (-1.3 * eaten).exp()) + 0.10 * gulp);
         let tau = if b.1 > b.0 { 0.10 } else { 0.30 };
         moving |= ease(&mut b, dt, tau, 1e-4);
         self.bite = b.0;
@@ -382,7 +391,10 @@ impl Pipe {
 struct Zone { share: (f32, f32), gap: (f32, f32), rgb: [(f32, f32); 3], lit: f32 }
 struct Body {
     id: u64, rgb: [f32; 3], size: (f32, f32), ring: usize, slot: usize, phase: f64,
-    life: f32, gone: bool, drift: f32,
+    /// 出现了多少；不在名单里了；掉过头回不来了；答完了在等人
+    life: f32, gone: bool, lost: bool, idle: bool,
+    /// 往里掉了多少秒、有多亮（0 是暗着等）、带子的尾和头走到哪了、刚吃到行星时闪的那一下
+    fall: f32, awake: f32, link: (f32, f32), flare: (f32, f32),
     /// 还没流出去的量、流量、所属那一圈的余辉
     tank: f32, pipe: Pipe, glow: f32,
     /// 速率（现在、目标）、丝纹走了多远（带子长度为 1）、亮纹走了几个
@@ -391,7 +403,17 @@ struct Body {
     aim: f32, spot: f32, flip: bool, tag: Option<Band>,
 }
 /// 行星，绕着恒星转
-struct Moon { id: u64, star: u64, rgb: [f32; 3], size: f32, slot: usize, phase: f64, life: f32, gone: bool, tank: f32, pipe: Pipe }
+struct Moon { id: u64, star: u64, rgb: [f32; 3], size: f32, slot: usize, phase: f64, life: f32, gone: bool, fall: f32, tank: f32, pipe: Pipe }
+impl Body {
+    /// 掉到哪了：轨道半径（`edge` 是盘的外缘）、离开原来轨道后还剩几成倾斜和拉长、还剩几成质量
+    fn sink(&self, edge: f32) -> (f32, f32, f32) {
+        let q = (self.fall / SINK).min(1.0);
+        let left = 1.0 - q * q * (0.35 + 0.65 * q);
+        (lerp(edge, ORBITS[self.slot].0, left), left, 1.0 - smooth(0.40, 0.98, q))
+    }
+    /// 带子在不在：0 是没有
+    fn tied(&self) -> f32 { self.link.1 * (1.0 - self.link.0) }
+}
 const MOONS_EACH: usize = 8;
 const MAX_MOONS: usize = 24;
 /// 每个位置在第几层、起始角。同一层转得一样快，不会相撞
@@ -415,6 +437,8 @@ struct Sun {
     id: u64, x: f32, y: f32, depth: f32, rad: f32, fade: f32, front: f32, rgb: [f32; 3], spin: f32,
     /// 被扯的程度和方向
     pull: f32, dir: (f32, f32),
+    /// 球面和日冕各有多亮，1 是平时
+    heat: (f32, f32),
     /// 两个像各自的包围盒（像素），和透镜表在 `Scene::lens` 里的位置、步长
     boxes: [[i32; 4]; 2], table: usize, step: f32,
 }
@@ -444,6 +468,7 @@ const JOIN: f32 = 0.62; // 走到这里正好贴上盘的外缘，后面的一�
 const SILK_CUT: f32 = 1.75; // 气流画到几倍宽度
 const LENS_N: usize = 512;
 const SUN_CUT: f32 = 3.0; // 日冕画到几倍半径
+const PULL: f32 = 1.1; // 恒星最多被扯得多尖
 
 /// 带子上同时有几道亮纹
 fn beads(rate: f32) -> f32 { 2.0 + 0.0135 * rate }
@@ -493,12 +518,23 @@ impl Hole {
 
         // 行星：转得快，回复先流到自己的恒星
         for m in &mut self.moons {
-            let Some(b) = self.bodies.iter_mut().find(|b| b.id == m.star) else { (m.life, m.tank, m.pipe) = (0.0, 0.0, Pipe::default()); continue };
-            let gone = m.gone || b.gone;
-            let life = (m.life + dt / if gone { -1.0 } else { 1.3 }).clamp(0.0, 1.0);
-            moving |= life != m.life;
-            m.life = life;
-            let turn = TAU / MOON_PERIOD[MOON_SLOTS[m.slot].0] * (c.speed.sqrt() + if gone { 1.5 } else { 0.0 });
+            let Some(b) = self.bodies.iter_mut().rev().find(|b| b.id == m.star) else { (m.life, m.fall, m.tank, m.pipe) = (0.0, 0.0, 0.0, Pipe::default()); continue };
+            if m.gone || b.gone || b.lost {
+                m.fall = (m.fall + dt / PLUNGE).min(1.0);
+                if m.fall == 1.0 && m.life > 0.0 {
+                    // 撞上了：恒星闪一下，一团气顺着带子流进黑洞
+                    b.flare.1 = 1.0;
+                    b.tank = (b.tank + 0.9 * m.life).min(2.2);
+                    m.life = 0.0;
+                }
+                moving |= m.life > 0.0;
+            } else {
+                if m.life == 0.0 { m.fall = 0.0; }
+                moving |= m.life < 1.0 || m.fall > 0.0;
+                (m.life, m.fall) = ((m.life + dt / 1.3).min(1.0), (m.fall - dt).max(0.0));
+            }
+            // 越往里转得越快
+            let turn = TAU / MOON_PERIOD[MOON_SLOTS[m.slot].0] * (c.speed.sqrt() * (1.0 - m.fall)) + 9.0 * m.fall * (0.25 + 0.75 * m.fall);
             m.phase = (m.phase + (turn * dt) as f64) % std::f64::consts::TAU;
             m.pipe.step(m.tank, dt, 0.07, c, ticks);
             m.tank *= (-dt / 0.32).exp();
@@ -508,33 +544,50 @@ impl Hole {
         }
         self.moons.retain(|m| !m.gone || m.life > 0.0);
 
-        // 恒星：绕行、出现、飘远、放出气流
-        let mut eaten = 0.0;
+        // 恒星：绕行、出现、变暗等着、被撕开吸进去、放出气流
+        let (mut eaten, mut gulp) = (0.0, 0.0f32);
         for b in &mut self.bodies {
-            let r = ORBITS[b.slot].0 + b.drift;
-            b.phase = (b.phase + (ORBIT * r.powf(-1.5) * dt * c.speed) as f64) % std::f64::consts::TAU;
-            let life = (b.life + dt / if b.gone { -1.3 } else { 1.1 }).clamp(0.0, 1.0);
-            moving |= life != b.life;
-            b.life = life;
-            if b.gone { b.drift += dt * 5.0; } else if b.drift > 0.0 { b.drift = (b.drift - dt * 6.0).max(0.0); moving = true; }
+            if b.gone || b.lost { b.fall += dt; b.lost |= b.fall > NO_RETURN; } else { b.fall = (b.fall - dt * 1.5).max(0.0); }
+            moving |= b.fall > 0.0 || b.life < 1.0;
+            b.life = (b.life + dt / 1.1).min(1.0);
+            let q = (b.fall / SINK).min(1.0);
+            let r = ORBITS[b.slot].0;
+            b.phase = (b.phase + ((ORBIT * r.powf(-1.5) * c.speed + 2.6 * q * q) * dt) as f64) % std::f64::consts::TAU;
+            // 流干之前一直往外涌
+            if q < 1.0 { b.tank = b.tank.max(1.7 * smooth(0.18, 0.45, q)); }
+            let mut lit = (b.awake, if b.idle && b.fall == 0.0 { 0.0 } else { 1.0 });
+            moving |= ease(&mut lit, dt, 0.45, 2e-3);
+            b.awake = lit.0;
+            // 带子：等着的时候从恒星那头断开、流完；醒来重新长过去
+            let old = b.link;
+            if q > EBB { b.link.0 = ((b.fall - SINK * EBB) / (DRY + SINK * (1.0 - EBB))).min(1.0); }
+            else if lit.1 == 0.0 || (b.link.0 > 0.0 && b.link.0 < 1.0) { b.link.0 = (b.link.0 + dt / 1.5).min(1.0); }
+            else if b.link.0 == 1.0 { b.link = (0.0, 0.0); }
+            else { b.link.1 = (b.link.1 + dt / 1.1).min(1.0); }
+            moving |= b.link != old;
+            // 很快亮起来、慢慢落回去
+            moving |= ease(&mut b.flare, dt, 0.09, 2e-3);
+            b.flare.1 = if b.flare.1 > 4e-3 { b.flare.1 * (-dt / 0.35).exp() } else { 0.0 };
             moving |= ease(&mut b.size, dt, 0.4, 1e-3) | ease(&mut b.rate, dt, 1.2, 0.05);
             // 速率决定亮纹走多快（一秒走过带子的几分之几）、排多密
             let pace = (0.035 + 0.0018 * b.rate.0) * drive;
             b.run = (b.run + (pace * dt) as f64) % 1000.0;
             b.beat = (b.beat + (pace * beads(b.rate.0) * dt) as f64) % 64.0;
             b.pipe.step(b.tank, dt, 0.16, c, ticks);
-            b.tank *= (-dt / 0.75).exp();
+            b.tank *= (-dt / if q < 1.0 { 0.75 } else { 0.15 }).exp();
             if b.tank < 4e-3 { b.tank = 0.0; }
             let landed = b.pipe.past(c, FALL * JOIN);
             eaten += landed;
+            if b.lost { gulp = gulp.max(landed); }
             let mut g = (b.glow, landed);
             let tau = if g.1 > g.0 { 0.25 } else { 0.9 };
             ease(&mut g, dt, tau, 1e-3);
             b.glow = g.0;
             moving |= b.tank > 0.0 || b.glow > 0.0 || b.pipe.peak() > 0.0;
         }
-        self.bodies.retain(|b| !b.gone || b.life > 0.0);
-        moving |= self.zoom.step(dt, eaten);
+        // 余辉散尽了才算走
+        self.bodies.retain(|b| !b.lost || b.fall < SINK + DRY || b.pipe.peak() > 0.01 || b.glow > 0.01);
+        moving |= self.zoom.step(dt, eaten, gulp);
 
         // 采样表容得下几个百分点的缩放（平移行号就行），差得多了才重建
         let off = (self.built / self.zoom.now).ln();
@@ -576,18 +629,23 @@ impl Hole {
         let mut sc = std::mem::take(&mut self.scene);
         sc.suns.clear(); sc.lens.clear(); sc.orbs.clear(); sc.segs.clear(); sc.wires.clear(); sc.arcs.clear(); sc.paths.clear(); sc.order.clear();
         self.field.clear(self.clock.wave);
-        for b in &self.bodies {
-            let (r0, t1, t2) = ORBITS[b.slot];
+        for (nth, b) in self.bodies.iter().enumerate() {
+            let (_, t1, t2) = ORBITS[b.slot];
             let (t1, t2) = (t1.to_radians().sin(), t2.to_radians().sin());
-            let r = r0 + b.drift;
-            let spot = |r: f32, a: f32, lift: f32| { let (s, c) = a.sin_cos(); let z = lift * (c * t1 + s * t2); let n = (1.0 + z * z).sqrt(); [r * c / n, r * s / n, r * z / n] };
+            let (r, tilt, mass) = b.sink(edge);
+            // `lift` 是还剩几成倾斜和左右拉长：1 在轨道上，0 贴着盘
+            let spot = |r: f32, a: f32, lift: f32| { let (s, c) = a.sin_cos(); let z = lift * (c * t1 + s * t2); let n = (1.0 + z * z).sqrt(); [r * c / n, r * s / n * (1.0 + (WIDE - 1.0) * lift), r * z / n] };
             let life = smooth(0.0, 1.0, b.life);
-            let home = spot(r, b.phase as f32, 1.0);
+            let home = spot(r, b.phase as f32, tilt);
             let (x, y, depth, m) = project(home);
-            let ball = 1.18 * b.size.0.sqrt();
-            let rad = (ball * m * if b.gone { 0.7 + 0.3 * life } else { life }).max(1e-3);
-            let mut sun = Sun { id: b.id, x, y, depth, rad, fade: life, front: smooth(0.4, -0.4, depth), rgb: b.rgb, spin: ((t * 0.05 + b.slot as f64 * 0.37) % 100.0) as f32,
-                pull: (0.25 + 0.75 * b.pipe.emit) * life, dir: (1.0, 0.0), boxes: [[0; 4]; 2], table: sc.lens.len(), step: 0.0 };
+            let ball = 1.18 * b.size.0.sqrt() * mass.sqrt() * (1.0 + 0.10 * b.flare.0);
+            let rad = (ball * m * life).max(1e-3);
+            // 被扯得越厉害越亮、越尖
+            let torn = smooth(0.08, 0.55, b.fall / SINK);
+            let tied = b.tied();
+            let mut sun = Sun { id: b.id, x, y, depth, rad, fade: life * smooth(0.0, 0.06, mass), front: smooth(0.4, -0.4, depth), rgb: b.rgb, spin: ((t * 0.05 + b.slot as f64 * 0.37) % 100.0) as f32,
+                pull: ((0.25 + 0.75 * b.pipe.emit) * life * tied + 0.6 * torn).min(PULL), dir: (1.0, 0.0),
+                heat: (lerp(0.26, 1.0, b.awake) + 0.35 * torn + 0.8 * b.flare.0, lerp(0.10, 1.0, b.awake) + 0.5 * torn + 1.8 * b.flare.0), boxes: [[0; 4]; 2], table: sc.lens.len(), step: 0.0 };
 
             // 带子：沿轨道方向往前绕，越来越贴着盘的外缘，再卷进自己那一圈
             let (ring, half) = self.ring_at(b.ring);
@@ -596,7 +654,7 @@ impl Hole {
             let node = |a: f32| {
                 let near = near(a);
                 let r1 = if a < JOIN { edge + (r - edge) * near * near } else { lerp(edge, ring.max(R_IN + 0.6) * z, smooth(JOIN, 1.0, a)) };
-                let p = spot(r1, b.phase as f32 + SWEEP * a, smooth(0.0, 1.0, near));
+                let p = spot(r1, b.phase as f32 + SWEEP * a, tilt * smooth(0.0, 1.0, near));
                 let (px, py, pd, pm) = project(p);
                 let rho = len(px, py).max(1e-3);
                 let at = image(rho, pd) / rho / k;
@@ -606,19 +664,36 @@ impl Hole {
                 let clear = lerp(1.0, smooth(0.1, 1.5 * z.max(0.3), rho), smooth(1.0, 4.0, pd) * (near > 0.0) as u8 as f32);
                 Node { a, x: cx + px * at, y: cy - py * at, sx: px / k, sy: py / k, over: 1.0 - hide, depth: pd, wide: pm, dens: clear, ..Node::default() }
             };
-            let mut pts: Vec<Node> = Vec::with_capacity(KNOTS + 24);
-            for i in 0..KNOTS {
+            let mut pts: Vec<Node> = Vec::with_capacity(KNOTS + 41);
+            if tied > 0.0 { for i in 0..KNOTS {
                 let n = node(i as f32 / (KNOTS - 1) as f32);
                 // 透镜把这一段拉得很长时中间补几个点，弯过去才圆滑
                 if let Some(&m) = pts.last() {
-                    let parts = ((len(n.x - m.x, n.y - m.y) / (0.09 * w as f32)) as usize).min(7) + 1;
+                    let parts = ((len(n.x - m.x, n.y - m.y) / (4.8 / k)) as usize).min(7) + 1;
                     for q in 1..parts { pts.push(node(lerp(m.a, n.a, q as f32 / parts as f32))); }
                 }
                 pts.push(n);
+            } }
+            // 急弯处加密，不然一小段就转过大半圈，外侧会被切平
+            for _ in 0..3 {
+                let sharp = |v: &[Node], i: usize| i > 0 && i + 1 < v.len() && {
+                    let (ax, ay, bx, by) = (v[i].x - v[i - 1].x, v[i].y - v[i - 1].y, v[i + 1].x - v[i].x, v[i + 1].y - v[i].y);
+                    let (la, lb) = (len(ax, ay), len(bx, by));
+                    la.min(lb) > 1.0 && ax * bx + ay * by < 0.85 * la * lb
+                };
+                let mut i = 1;
+                let mut old = sharp(&pts, 0);
+                while i < pts.len() && pts.len() < KNOTS + 40 {
+                    let now = sharp(&pts, i);
+                    if old || now { let m = node((pts[i - 1].a + pts[i].a) / 2.0); pts.insert(i, m); i += 1; }
+                    old = now;
+                    i += 1;
+                }
             }
             let count = pts.len();
+            if count > 0 {
             // 水滴的尖朝着画面上带子离开的方向
-            { let (dx, dy) = (pts[2].x - pts[0].x, pts[0].y - pts[2].y); let l = len(dx, dy).max(1e-4); sun.dir = (dx / l, dy / l); }
+            { let to = pts.iter().skip(2).find(|n| len(n.x - pts[0].x, n.y - pts[0].y) * k > 2.2 * rad).unwrap_or(&pts[2]); let (dx, dy) = (to.x - pts[0].x, pts[0].y - to.y); let l = len(dx, dy).max(1e-4); sun.dir = (dx / l, dy / l); }
             let start = pts[0];
             // 亮纹按没有透镜时的长度走，不会忽快忽慢
             for i in 1..count { pts[i].l = pts[i - 1].l + len(pts[i].sx - pts[i - 1].sx, pts[i].sy - pts[i - 1].sy); }
@@ -634,14 +709,19 @@ impl Hole {
                 // 丝带自己慢慢翻卷，有宽有窄
                 let fold = ((n.l * 9.0) as f64 - self.clock.wave * 0.9 - b.slot as f64 * 1.7).sin() as f32;
                 n.twist = 0.38 * ((n.l * 11.0) as f64 - self.clock.wave * 1.7 - b.slot as f64).sin() as f32;
+                // 尾和头都收成细尖
+                let whole = smooth(b.link.0 * 1.45 - 0.45, b.link.0 * 1.45, a.max(1e-3)) * smooth(b.link.1 * 1.3, b.link.1 * 1.3 - 0.3, a);
                 // 细到两个像素以下的地方：宽度封底、按能量变暗，丝纹淡成平均值，慢慢移动时才不会一明一暗
                 let body = 0.24 + 0.40 * smooth(0.0, 0.45, a) + 0.30 * smooth(0.45, 1.0, a);
                 let shrink = lerp(1.0, z.clamp(0.22, 1.0), smooth(0.25, JOIN, a));
-                let thin = body * (0.58 + 0.95 * power.sqrt()) * (1.0 + 0.24 * fold) * shrink * b.size.0.sqrt() * n.wide / k;
+                let thin = body * (0.58 + 0.95 * power.sqrt()) * (1.0 + 0.24 * fold) * shrink * b.size.0.sqrt() * n.wide / k * (1.0 + 0.7 * torn);
+                let thin = thin * (0.2 + 0.8 * whole);
                 n.wide = thin.max(2.0);
                 n.grain = smooth(1.5, 6.0, thin);
                 n.dens *= (0.34 + 0.12 * (b.rate.0 / 150.0).min(1.0) + 0.85 * power) * life * (thin / n.wide) * (1.0 - smooth(JOIN - 0.04, 1.0, a))
-                    * smooth(0.75, 1.7, len(n.x - start.x, n.y - start.y) * k / rad); // 从恒星表面长出来，不盖住它
+                    // 从恒星表面长出来，不盖住它
+                    * smooth(0.75, 1.7, len(n.x - start.x, n.y - start.y) * k / rad)
+                    * whole;
                 n.beat = (b.beat + 64.0) as f32 - n.l * beads(b.rate.0);
             }
             // 纹理层级只跟画面大小走。不能按每段当时的宽度选：宽度随流量起伏，跨过界限的那一帧会跳一下
@@ -655,9 +735,12 @@ impl Hole {
                 sc.order.push(((p[0].depth + p[1].depth) / 2.0, Thing::Seg(sc.segs.len() as u16), [area[1], area[3]]));
                 sc.segs.push(Seg { a: p[0], b: p[1], rgb: b.rgb, area, lod, flow, beads: (b.rate.0 / 40.0).min(1.0) });
             }
+            }
             sc.paths.push(pts);
             // 贴上盘的地方亮起来，波纹往里传，自己那一圈留一点余辉
-            self.field.ripple(b, &self.clock, b.phase as f32 + SWEEP * (JOIN + 0.05), ORBIT * r.powf(-1.5), ring, half);
+            self.field.ripple(b, &self.clock, b.phase as f32 + SWEEP * (JOIN + 0.05), ORBIT * ORBITS[b.slot].0.powf(-1.5), ring, half);
+
+            if sun.fade <= 0.0 { continue; }
 
             // 透镜表：屏幕半径 → 缩放系数，乘上屏幕坐标就是光线在恒星那个深度的位置
             let g = rad * SUN_CUT;
@@ -686,6 +769,7 @@ impl Hole {
             sc.order.push((depth, Thing::Sun(sc.suns.len() as u16), rows));
             sc.suns.push(sun);
 
+            if self.bodies[nth + 1..].iter().any(|o| o.id == b.id) { continue; } // 同一个会话又来了一颗，行星归新的
             for m in self.moons.iter().filter(|m| m.star == b.id && m.life > 0.0) { self.stage_moon(&mut sc, m, b, home, ball, depth, &look, &project, &image); }
         }
         self.field.seal();
@@ -712,7 +796,9 @@ impl Hole {
         let (cx, cy) = (self.w as f32 / 2.0, self.h as f32 / 2.0);
         let life = smooth(0.0, 1.0, m.life) * smooth(0.0, 0.6, b.life);
         let layer = MOON_SLOTS[m.slot].0 as f32;
-        let ring = (ball * 1.75 + 0.45 + 0.85 * layer) * (0.25 + 0.75 * life);
+        // 坠落：先慢后快地盘进恒星，个头不变，轨迹越拖越亮
+        let dive = m.fall * m.fall * (0.4 + 0.6 * m.fall);
+        let ring = lerp((ball * 1.75 + 0.45 + 0.85 * layer) * (0.25 + 0.75 * life), ball * 0.8, dive);
         // 每颗恒星的行星轨道朝向不同，同一颗恒星的几层只差一点
         let (ta, tb) = (0.55 * (b.slot as f32 * 2.1 + 0.9 + layer * 0.30).sin(), 0.45 * (b.slot as f32 * 1.7 + layer * 0.35).cos());
         let away = |a: f32, r: f32| { let (s, c) = a.sin_cos(); let z = c * ta + s * tb; let n = r / (1.0 + z * z).sqrt(); [c * n, s * n, z * n] };
@@ -726,7 +812,7 @@ impl Hole {
         let rho = len(x, y).max(0.02);
         // 光从恒星来
         let sun = look([-out[0] / ring, -out[1] / ring, -out[2] / ring]);
-        let glow = m.pipe.emit;
+        let glow = m.pipe.emit.max(0.9 * dive);
         for flip in [1.0f32, -1.0] {
             // 对面那个像只在恒星转到后方时才有
             if flip < 0.0 && depth < 2.0 { continue; }
@@ -771,7 +857,7 @@ impl Hole {
                 (pts[i].tx, pts[i].ty) = ((c.x - a.x) / l, (c.y - a.y) / l);
             }
             for p in pts[..n].windows(2) {
-                if p[0].dens.max(p[1].dens) < 4e-3 || len(p[0].x - p[1].x, p[0].y - p[1].y) > 0.1 * self.w as f32 { continue; }
+                if p[0].dens.max(p[1].dens) < 4e-3 || len(p[0].x - p[1].x, p[0].y - p[1].y) > 5.3 / k { continue; }
                 let area = around(&p[0], &p[1], p[0].wide.max(p[1].wide) + 1.0, self.w, self.h);
                 if area[0] >= area[2] || area[1] >= area[3] { continue; }
                 sc.order.push(((p[0].depth + p[1].depth) / 2.0 + 0.02, Thing::Wire(sc.wires.len() as u16), [area[1], area[3]]));
@@ -779,7 +865,7 @@ impl Hole {
             }
         };
         let fat = self.scale.max(0.5);
-        string(9, &|q| (away(at - 1.25 * q, ring), (1.5 - 0.5 * q) * fat, 0.42 * life * (1.0 - q) * (1.0 - q)));
+        string(9, &|q| (away(at - (1.25 + 0.9 * m.fall) * q, ring * (1.0 + 0.5 * m.fall * q)), (1.5 - 0.5 * q + 0.7 * m.fall) * fat, (0.42 + 0.9 * m.fall) * life * (1.0 - q) * (1.0 - q)));
         if m.pipe.peak() > 4e-3 {
             string(8, &|q| (away(at + 1.1 * q, lerp(ring, ball * 0.85, q)), (1.7 + 1.1 * q) * fat, 1.5 * m.pipe.past(&self.clock, MOON_FALL * q)));
         }
@@ -797,6 +883,7 @@ impl Hole {
         let mut taken: Vec<(f32, f32)> = Vec::new();
         let mut moving = false;
         for (b, pts) in self.bodies.iter_mut().zip(&self.scene.paths) {
+            if pts.is_empty() { b.tag = None; continue; }
             let score = |n: &Node| {
                 let mut v = -1.1 * (n.a - 0.33).abs() - 3.0 * smooth(0.25, 0.1, n.dens) - 1.3 * n.ty * n.ty - 4.0 * (0.75 - n.over).max(0.0) - 0.4 * smooth(-2.0, 6.0, n.depth);
                 for &(id, x, y, r, d) in &suns {
@@ -826,7 +913,7 @@ impl Hole {
             let depth = lerp(n.depth, m.depth, f);
             let clear = suns.iter().all(|&(_, x, y, r, d)| d > depth || len(mid.0 - x, mid.1 - y) > r);
             let power = b.pipe.past(&self.clock, FALL * b.spot);
-            b.tag = Some(Band { id: b.id, mid, angle, front: clear && lerp(n.over, m.over, f) > 0.75, glow: ((0.35 + 0.65 * power) * b.life).min(1.0) });
+            b.tag = Some(Band { id: b.id, mid, angle, front: clear && lerp(n.over, m.over, f) > 0.75, glow: ((0.35 + 0.65 * power) * b.life * b.tied()).min(1.0) });
             taken.push(mid);
         }
         moving
@@ -1328,7 +1415,7 @@ impl Field {
         self.on = true;
         for (row, n) in self.sum.chunks_exact_mut(FIELD_W).zip(&self.rows) {
             let (r, gone) = (n.r, n.gone);
-            let amp = b.pipe.past(clock, FALL * (JOIN + 0.05) + gone) * n.near + n.calm * b.life;
+            let amp = b.pipe.past(clock, FALL * (JOIN + 0.05) + gone) * n.near + n.calm * b.life * b.tied();
             let own = 0.30 * b.glow * smooth(half + 0.25, half * 0.6, (r - ring).abs());
             if own > 1e-3 { for v in row.iter_mut() { *v += own; } }
             if amp < 2e-3 { continue; }
@@ -1442,8 +1529,8 @@ impl Bloom {
             self.out[s.clone()].copy_from_slice(&self.src[s.clone()]);
             soften(&mut self.out[s.clone()], &mut self.tmp, w, h, 1);
             // 近处一圈亮边、中等的光晕、很远很淡的一层
-            grow(&self.quarter[b], w4, h4, &mut self.half[a.clone()], w2, h2, 0.55, 0.38);
-            grow(&self.half[a], w2, h2, &mut self.out[s.clone()], w, h, 0.42, 1.0);
+            grow(&self.quarter[b], &mut self.tmp, w4, h4, &mut self.half[a.clone()], w2, h2, 0.55, 0.38);
+            grow(&self.half[a], &mut self.tmp, w2, h2, &mut self.out[s.clone()], w, h, 0.42, 1.0);
             // 光晕早早淡出，靠近窗口边缘时看不出被切断
             for (row, fy) in self.out[s].chunks_exact_mut(w).zip(&self.fade.1) { for (v, fx) in row.iter_mut().zip(&self.fade.0) { *v *= fx * fy; } }
         }
@@ -1474,17 +1561,21 @@ fn shrink(s: &[f32], w: usize, h: usize, d: &mut [f32], dw: usize, dh: usize) {
 }
 /// d = d·own + 放大两倍的 s·add，双线性
 #[inline(always)]
-fn grow(s: &[f32], sw: usize, sh: usize, d: &mut [f32], w: usize, h: usize, own: f32, add: f32) {
+fn grow(s: &[f32], tmp: &mut [f32], sw: usize, sh: usize, d: &mut [f32], w: usize, h: usize, own: f32, add: f32) {
+    // 先竖着混成一行，再横着放大：没有逐格的越界判断，编译器能一次算 8 个
+    let half = w / 2;
+    let row = &mut tmp[..half + 2];
     for y in 0..h {
         // 源格子 (y/2)+1 的中心对着目标 y=2j+0.5
         let (j, f) = if y & 1 == 0 { (y / 2, 0.75) } else { (y / 2 + 1, 0.25) };
         let (a, b) = (&s[j * sw..][..sw], &s[(j + 1).min(sh - 1) * sw..][..sw]);
         let o = &mut d[y * w..][..w];
-        for x in 0..w / 2 {
-            let v = |i: usize| a[i] + (b[i] - a[i]) * f;
-            let (l, m, r) = (v(x), v(x + 1), v((x + 2).min(sw - 1)));
-            o[2 * x] = o[2 * x] * own + (l * 0.25 + m * 0.75) * add;
-            o[2 * x + 1] = o[2 * x + 1] * own + (m * 0.75 + r * 0.25) * add;
+        let n = sw.min(half + 2);
+        for ((v, a), b) in row.iter_mut().zip(&a[..n]).zip(&b[..n]) { *v = a + (b - a) * f; }
+        for i in n..half + 2 { row[i] = row[n - 1]; }
+        let (l, m, r) = (&row[..half], &row[1..][..half], &row[2..][..half]);
+        for (((o, l), m), r) in o.as_chunks_mut::<2>().0.iter_mut().zip(l).zip(m).zip(r) {
+            *o = [o[0] * own + (l * 0.25 + m * 0.75) * add, o[1] * own + (m * 0.75 + r * 0.25) * add];
         }
     }
 }
@@ -1726,7 +1817,7 @@ fn sun<L: Lanes>(s: &mut [Cell], v: &View, u: &Sun, lens: &[f32], skin: &[u8]) {
     let inv = 1.0 / u.rad;
     let hot = [1.0, 0.95, 0.88];
     // 圆球（含拉长的尖和最软的边）不会超出的距离，外面只有日冕
-    let body2 = ((1.0 + 2.0 * v.k * inv) / (1.0 - 0.58 * u.pull.min(1.0))).powi(2);
+    let body2 = ((1.0 + 2.0 * v.k * inv) / (1.0 - 0.58 * u.pull.min(PULL))).powi(2);
     for (n, area) in u.boxes.iter().enumerate() {
         let Some((ys, x0, x1)) = v.cut(area) else { continue };
         for y in ys {
@@ -1744,7 +1835,7 @@ fn sun<L: Lanes>(s: &mut [Cell], v: &View, u: &Sun, lens: &[f32], skin: &[u8]) {
                 let d2 = dx * dx + dy * dy;
                 if !L::any(L::lt(d2, L::f(SUN_CUT * SUN_CUT))) { continue; }
                 let edge = L::max(one - d2 * L::f(1.0 / (SUN_CUT * SUN_CUT)), zero);
-                let halo = edge * edge * edge * L::f(0.50) / (L::f(0.35) + d2 * L::f(0.85));
+                let halo = edge * edge * edge * L::f(0.50 * u.heat.1) / (L::f(0.35) + d2 * L::f(0.85));
                 let a = L::load(&d.a);
                 let vis = one - a * L::f(1.0 - u.front);
                 let vis = vis * vis * L::f(u.fade * v.level); // 平方：恒星太亮，盘面得挡得更实
@@ -1778,7 +1869,7 @@ fn sun<L: Lanes>(s: &mut [Cell], v: &View, u: &Sun, lens: &[f32], skin: &[u8]) {
                 }
                 let halo = halo * (one - disc);
                 let keep = one - disc * L::f(u.front * u.fade);
-                let body = disc * lit * L::f(1.85);
+                let body = disc * lit * L::f(1.85 * u.heat.0);
                 let white = L::f(0.32) * lit;
                 for i in 0..3 {
                     let c = L::f(u.rgb[i]);
@@ -1869,8 +1960,9 @@ fn stream<L: Lanes>(s: &mut [Cell], v: &View, g: &Seg, tex: &[u8], beads: &[f32]
     for y in ys {
         let yy = y as f32 + 0.5;
         let py = L::f(yy);
-        let (lo, hi) = span(&quad, yy - 0.5, yy + 0.5);
-        let (c0, c1) = (x0.max(lo as usize / 8), x1.min((hi as usize) / 8 + 1));
+        // 掉头的那一段，四边形盖不住外侧，按整个包围盒画
+        let (lo, hi) = if a.tx * b.tx + a.ty * b.ty < 0.5 { (0.0, f32::MAX) } else { span(&quad, yy - 0.5, yy + 0.5) };
+        let (c0, c1) = (x0.max(lo as usize / 8), x1.min((hi as usize / 8).saturating_add(1)));
         for (c, d) in v.cells(s, y, c0, c1) {
             let px = across::<L>(c, 0.0);
             let d0 = (px - L::f(a.x)) * L::f(a.tx) + (py - L::f(a.y)) * L::f(a.ty);
@@ -1883,10 +1975,14 @@ fn stream<L: Lanes>(s: &mut [Cell], v: &View, g: &Seg, tex: &[u8], beads: &[f32]
             // 中线按两头的切线弯成三次曲线，段数少也看不出折角
             let u = one - t;
             let bow = t * u * (L::f(bow0) * u - L::f(bow1) * t);
-            let ac = (oy * mix::<L>(a.tx, b.tx, t) - ox * mix::<L>(a.ty, b.ty, t) - bow) * mix::<L>(1.0 / a.wide, 1.0 / b.wide, t);
-            let e = one - ac * ac * L::f(1.0 / (SILK_CUT * SILK_CUT));
+            let (tx, ty, thin) = (mix::<L>(a.tx, b.tx, t), mix::<L>(a.ty, b.ty, t), mix::<L>(1.0 / a.wide, 1.0 / b.wide, t));
+            let ac = (oy * tx - ox * ty - bow) * thin;
+            // 掉头处切线抵消，改看到中线的距离，见 `wire`
+            let lost = L::max(L::f(0.75) - tx * tx - ty * ty, zero) * L::f(1.0 / 0.75);
+            let e = one - (ac * ac + (ox * ox + oy * oy) * thin * thin * lost) * L::f(1.0 / (SILK_CUT * SILK_CUT));
             let body = L::pick(L::lt(zero, e), inside, zero) * L::max(e, zero);
             if !L::any(L::lt(zero, body)) { continue; }
+            let inside = L::pick(L::lt(zero, e), inside, zero);
             let e2 = body * body;
             let body = e2 * e2; // 约等于 exp(−1.3·ac²)
             let tw = ac + mix::<L>(a.twist, b.twist, t) * L::max(one - ac * ac * L::f(0.144), zero);
@@ -1940,8 +2036,11 @@ fn wire<L: Lanes>(s: &mut [Cell], v: &View, g: &Wire) {
             let inside = L::pick(L::lt(d0, zero), zero, L::pick(L::lt(d1, zero), one, zero));
             let t = L::min(L::max(d0 / L::max(d0 - d1, L::f(1e-4)), zero), one);
             let (ox, oy) = (px - mix::<L>(a.x, b.x, t), py - mix::<L>(a.y, b.y, t));
-            let ac = (oy * mix::<L>(a.tx, b.tx, t) - ox * mix::<L>(a.ty, b.ty, t)) / mix::<L>(a.wide, b.wide, t);
-            let e = L::max(one - ac * ac, zero) * inside;
+            let (tx, ty) = (mix::<L>(a.tx, b.tx, t), mix::<L>(a.ty, b.ty, t));
+            // 线在这里掉头时两头的切线相反、抵消得很短，方向不可信，改用到中线的距离；不然会涂满一个方块
+            let (l2, off, w) = (tx * tx + ty * ty, oy * tx - ox * ty, mix::<L>(a.wide, b.wide, t));
+            let far = L::max(off * off / L::max(l2, L::f(1e-3)), (ox * ox + oy * oy) * (one - l2));
+            let e = L::max(one - far / (w * w), zero) * inside;
             if !L::any(L::lt(zero, e)) { continue; }
             let e = e * e * mix::<L>(a.dens, b.dens, t) * L::f(v.level);
             let e = if g.under { e * (one - L::load(&d.a)) } else { e };
@@ -2026,6 +2125,8 @@ fn finish<L: Lanes>(cells: &mut [Cell], wide: &[Vec<Wide>; 2], f: f32, tone: &[f
         let [mut r, mut g, mut b] = [L::load(&c.rgb[0]), L::load(&c.rgb[1]), L::load(&c.rgb[2])];
         let mut a = L::load(&c.a);
         if L::zero(L::or(L::or(L::bits(r), L::bits(g)), L::or(L::bits(b), L::bits(a)))) {
+            let most = |w: &Wide| L::max(L::load(&w.0[3]), L::max(L::load(&w.0[4]), L::load(&w.0[5])));
+            if !L::any(L::lt(L::f(0.02), L::max(most(up), most(down)))) { out.fill(0); continue; } // 全黑的地方很多，早点走
             // 只有柔光的地方，直接用映射好的
             r = between::<L>(&up.0[3], &down.0[3], f) * m;
             g = between::<L>(&up.0[4], &down.0[4], f) * m;
@@ -2293,7 +2394,7 @@ mod avx {
 mod tests {
     use super::*;
     fn rings(n: usize, seed: u32) -> Vec<Ring> { random(n * 3, seed + 1).chunks_exact(3).map(|v| Ring { share: v[0], rgb: (v[1] * 16_777_215.0) as u32, joined: v[2] > 0.6 }).collect() }
-    fn stars(n: usize) -> Vec<Star> { (0..n).map(|i| Star { id: i as u64, rgb: 0x46b4ff ^ i as u32 * 0x1234, size: 0.4 + i as f32 * 0.1, ring: i }).collect() }
+    fn stars(n: usize) -> Vec<Star> { (0..n).map(|i| Star { id: i as u64, rgb: 0x46b4ff ^ i as u32 * 0x1234, size: 0.4 + i as f32 * 0.1, ring: i, idle: false }).collect() }
     fn hole(w: usize, h: usize, scale: f32, r: usize, s: usize) -> (Hole, Vec<u32>) {
         let mut o = Hole::new(w, h, scale);
         o.set_rings(&rings(r, 3));
@@ -2330,7 +2431,7 @@ mod tests {
     /// 各种尺寸、数量、乱序操作：不越界、颜色不超过不透明度、画布外不动、返回的区域盖住所有变化
     #[test]
     fn any_input() {
-        for (w, h, scale) in [(0, 0, 1.0), (1, 1, 1.0), (3, 2, 2.0), (7, 40, 1.0), (40, 7, 1.0), (33, 17, 1.5), (64, 64, 0.1), (201, 133, 1.25), (560, 380, 1.0)] {
+        for (w, h, scale) in [(0, 0, 1.0), (1, 1, 1.0), (3, 2, 2.0), (7, 40, 1.0), (40, 7, 1.0), (33, 17, 1.5), (64, 64, 0.1), (201, 133, 1.25), (760, 330, 1.0)] {
             for avx in [true, false] {
                 let (mut o, mut p) = hole(w, h, scale, 0, 0);
                 o.avx &= avx;
@@ -2372,7 +2473,7 @@ mod tests {
     fn can_move_between_threads() { fn send<T: Send>() {} send::<Hole>(); }
 
     /// 逐帧跑一段，返回最大的一处突跳 (分量, 第几帧, 第几块)，和最大的持续隔帧闪烁（一亮一暗连着 8 帧）。平稳变化时都接近 0
-    fn flicker(o: &mut Hole, speed: f32, frames: usize, skip: usize, mut each: impl FnMut(&mut Hole, usize)) -> ((f32, usize, usize), f32) {
+    fn flicker(o: &mut Hole, fps: f32, speed: f32, frames: usize, skip: usize, mut each: impl FnMut(&mut Hole, usize)) -> ((f32, usize, usize), f32) {
         let mut p = vec![0; o.w * o.h];
         let (cols, rows) = (o.w / 20, o.h / 20);
         let mut past: Vec<Vec<f32>> = Vec::new();
@@ -2380,7 +2481,7 @@ mod tests {
         let (mut beat, mut wave) = (vec![0.0f32; cols * rows], 0.0f32);
         for f in 0..frames {
             each(o, f);
-            o.frame(1.0 / 48.0, speed, &mut p);
+            o.frame(1.0 / fps, speed, &mut p);
             // 20×20 一块的平均亮度，0–255
             let mut m = vec![0.0f32; cols * rows];
             for (i, v) in p.iter().enumerate() { let (x, y) = (i % o.w / 20, i / o.w / 20); if x < cols && y < rows { m[y * cols + x] += ((v >> 16 & 255) + (v >> 8 & 255) + (v & 255)) as f32 / 1200.0; } }
@@ -2402,20 +2503,40 @@ mod tests {
     /// 48 帧、忙时（每秒几次回复、两倍转速、速率 300）：每小块的亮度都平稳变化，没有一帧亮一帧暗
     #[test]
     fn no_flicker_at_48_fps() {
-        let (mut o, _) = hole(560, 380, 1.0, 12, 4);
+        let (mut o, _) = hole(760, 330, 1.0, 12, 4);
         o.set_planets(&planets(8));
         for i in 0..4 { o.set_rate(i, 75.0 * (i + 1) as f32); }
-        let (worst, wave) = flicker(&mut o, 2.0, 600, 110, |o, f| if f % 11 == 0 { o.feed(f as u64 / 11 % 4, 0.7); });
+        let (worst, wave) = flicker(&mut o, 48.0, 2.0, 600, 110, |o, f| if f % 11 == 0 { o.feed(f as u64 / 11 % 4, 0.7); });
         println!("忙时：突跳最大 {:.3}/255，第 {} 帧第 {} 块；持续闪烁 {wave:.3}/255", worst.0, worst.1, worst.2);
         assert!(worst.0 < 2.2 && wave < 0.25, "{worst:?} {wave}");
+    }
+
+    /// 吸进去、变暗、行星坠落的全程也不闪。恒星飞得快，按 192 帧走，真在动的东西每帧变得很少，跳变藏不住
+    #[test]
+    fn swallowing_is_smooth() {
+        let (mut o, mut p) = hole(760, 330, 1.0, 12, 4);
+        o.set_planets(&planets(8));
+        for _ in 0..110 { o.frame(1.0 / 48.0, 1.0, &mut p); }
+        let (worst, wave) = flicker(&mut o, 192.0, 1.0, 1700, 0, |o, f| {
+            let mut s = stars(4);
+            match f {
+                40 => o.set_planets(&planets(4)),
+                200 => { s.remove(1); o.set_stars(&s) }
+                1000 => { s[3].idle = true; s.remove(1); o.set_stars(&s) }
+                1400 => { s.remove(1); o.set_stars(&s) }
+                _ => {}
+            }
+        });
+        println!("吸入：突跳最大 {:.3}/255，第 {} 帧第 {} 块；持续闪烁 {wave:.3}/255", worst.0, worst.1, worst.2);
+        assert!(worst.0 < 2.2 && wave < 0.45, "{worst:?} {wave}");
     }
 
     /// 从 0.12 一路长到 1.15，边长边吃：同样不闪
     #[test]
     fn growth_is_smooth() {
-        let (mut o, _) = hole(560, 380, 1.0, 12, 2);
+        let (mut o, _) = hole(760, 330, 1.0, 12, 2);
         o.set_size(0.12);
-        let (worst, wave) = flicker(&mut o, 0.3, 700, 110, |o, f| {
+        let (worst, wave) = flicker(&mut o, 48.0, 0.3, 700, 110, |o, f| {
             if f >= 110 { o.set_size(0.12 + 1.03 * (f - 110) as f32 / 480.0); }
             if f % 23 == 0 { o.feed(f as u64 / 23 % 2, 0.6); }
         });
@@ -2465,7 +2586,7 @@ mod tests {
         assert_eq!(o.pick(140.0 + m.x / k + 3.0, 95.0 - m.y / k + 3.0), Some(Pick::Planet(2)));
         // 恒星先走，行星还在名单里；恒星回来时重新甩出来
         o.set_stars(&[]);
-        run(&mut o, 60);
+        run(&mut o, 240);
         assert!(o.scene.orbs.is_empty() && o.bodies.is_empty() && o.bands().is_empty());
         o.set_stars(&stars(2));
         run(&mut o, 60);
@@ -2475,10 +2596,79 @@ mod tests {
         assert!(o.moons.is_empty() && o.scene.orbs.is_empty());
     }
 
+    /// 会话结束：恒星只往里掉、不往外飘，掉完黑洞鼓一下，收得干干净净；行星掉进恒星，恒星闪一下
+    #[test]
+    fn ended_stars_are_swallowed() {
+        for size in [0.12, 0.7, 1.15] {
+            let (mut o, mut p) = hole(760, 330, 1.0, 6, 3);
+            o.set_size(size);
+            o.set_planets(&[Planet { id: 9, star: 0, rgb: 0xff7a2e, size: 1.0 }, Planet { id: 10, star: 1, rgb: 0xff7a2e, size: 1.0 }]);
+            for _ in 0..240 { o.frame(1.0 / 48.0, 1.0, &mut p); }
+            o.set_planets(&[Planet { id: 10, star: 1, rgb: 0xff7a2e, size: 1.0 }]);
+            let mut flare = 0.0f32;
+            for _ in 0..90 { o.frame(1.0 / 48.0, 1.0, &mut p); flare = flare.max(o.bodies[0].flare.0); }
+            assert!(o.moons.len() == 1 && flare > 0.5, "{flare}");
+            let keep = stars(3);
+            o.set_stars(&keep[..1]);
+            let edge = (R_OUT - 0.2) * size;
+            let (mut last, mut top) = (f32::MAX, 0.0f32);
+            for f in 0..600 {
+                o.frame(1.0 / 48.0, 0.0, &mut p); // 别的都停了也照样吸完
+                if let Some(b) = o.bodies.iter().find(|b| b.id == 1) { let r = b.sink(edge).0; assert!(r <= last, "第 {f} 帧往外飘了"); last = r; }
+                assert!(o.scene.suns.iter().all(|s| s.x.is_finite() && s.y.is_finite()) && o.bands().len() == 1);
+                top = top.max(o.zoom.now);
+            }
+            assert!(last <= edge * 1.001 && top > size * 1.05 && top < size * 1.16, "{last} {top}");
+            assert!(o.bodies.len() == 1 && (o.zoom.now / size - 1.0).abs() < 0.01, "{} {}", o.bodies.len(), o.zoom.now);
+        }
+    }
+
+    /// 刚开始掉就又跑起来：拉回原轨道；掉过头了：旧的照样吸完，另来一颗新的
+    #[test]
+    fn can_come_back_early() {
+        let (mut o, mut p) = hole(280, 190, 1.0, 6, 2);
+        let mut run = |o: &mut Hole, n: usize| for _ in 0..n { o.frame(0.05, 1.0, &mut p); };
+        run(&mut o, 60);
+        o.set_stars(&stars(1));
+        run(&mut o, 12);
+        o.set_stars(&stars(2));
+        run(&mut o, 40);
+        assert!(o.bodies.len() == 2 && o.bodies.iter().all(|b| b.fall == 0.0 && !b.lost));
+        o.set_stars(&stars(1));
+        run(&mut o, 30);
+        o.set_stars(&stars(2));
+        o.feed(1, 1.0);
+        run(&mut o, 2);
+        assert!(o.bodies.iter().filter(|b| b.id == 1).count() == 2 && o.bands().len() == 2);
+        run(&mut o, 240);
+        assert!(o.bodies.len() == 2 && o.bodies.iter().all(|b| !b.lost));
+    }
+
+    /// 答完在等人：变暗、带子收走、留在轨道上，也停得下来；再说话就亮回来，带子重新连上
+    #[test]
+    fn waiting_stars_go_dim() {
+        let (mut o, mut p) = hole(280, 190, 1.0, 6, 2);
+        for _ in 0..60 { o.frame(0.05, 1.0, &mut p); }
+        let mut s = stars(2);
+        for v in &mut s { v.idle = true; }
+        o.set_stars(&s);
+        let mut n = 0;
+        while !o.still() { o.frame(0.05, 0.0, &mut p); n += 1; assert!(n < 400, "停不下来"); }
+        assert!(o.scene.suns.len() == 2 && o.scene.segs.is_empty() && o.bands().is_empty() && o.bodies.iter().all(|b| b.awake == 0.0));
+        s[0].idle = false;
+        o.set_stars(&s);
+        for _ in 0..80 { o.frame(0.05, 1.0, &mut p); }
+        assert!(o.bodies[0].tied() == 1.0 && o.bodies[0].awake == 1.0 && o.bodies[1].tied() == 0.0 && !o.scene.segs.is_empty());
+        // 暗着的直接关掉：先点亮再撕开
+        o.set_stars(&s[..1]);
+        for _ in 0..240 { o.frame(0.05, 1.0, &mut p); }
+        assert_eq!(o.bodies.len(), 1);
+    }
+
     /// 写字的位置：在画面里、互相错开、慢慢移动不跳
     #[test]
     fn tags_behave() {
-        let (mut o, mut p) = hole(560, 380, 1.0, 8, 5);
+        let (mut o, mut p) = hole(760, 330, 1.0, 8, 5);
         let mut old: Vec<Band> = Vec::new();
         let mut near = 0;
         for f in 0..5000 {
@@ -2486,7 +2676,7 @@ mod tests {
             let now = o.bands();
             assert_eq!(now.len(), 5);
             for (i, a) in now.iter().enumerate() {
-                assert!(a.mid.0 > 15.0 && a.mid.0 < 545.0 && a.mid.1 > 15.0 && a.mid.1 < 365.0, "{a:?}");
+                assert!(a.mid.0 > 15.0 && a.mid.0 < 745.0 && a.mid.1 > 15.0 && a.mid.1 < 315.0, "{a:?}");
                 assert!(a.angle.abs() <= PI / 2.0 + 0.13);
                 if f > 150 { if let Some(b) = old.iter().find(|b| b.id == a.id) { let d = len(a.mid.0 - b.mid.0, a.mid.1 - b.mid.1); assert!(d < 9.0, "第 {f} 帧跳了 {d}"); } }
                 near += now[..i].iter().filter(|b| len(a.mid.0 - b.mid.0, a.mid.1 - b.mid.1) < 24.0).count();
@@ -2563,28 +2753,29 @@ mod tests {
     /// 最挤的时候窗口最外一圈也是全透明
     #[test]
     fn border_is_clear() {
-        let (mut o, mut p) = hole(560, 380, 1.0, 12, 12);
+        let (mut o, mut p) = hole(760, 330, 1.0, 12, 12);
         for f in 0..240 {
             if f % 4 == 0 { for i in 0..12 { o.feed(i, 1.0); } }
             o.frame(0.1, 1.0, &mut p);
-            let edge = (0..560).flat_map(|x| [x, 379 * 560 + x]).chain((0..380).flat_map(|y| [y * 560, y * 560 + 559]));
+            let edge = (0..760).flat_map(|x| [x, 329 * 760 + x]).chain((0..330).flat_map(|y| [y * 760, y * 760 + 759]));
             for i in edge { assert!(p[i] >> 24 <= 3, "第 {f} 帧 {}", p[i] >> 24); }
         }
     }
 
     #[test]
     fn pick_finds_things() {
-        let (mut o, mut p) = hole(1120, 760, 2.0, 0, 3);
+        let (mut o, mut p) = hole(1520, 660, 2.0, 0, 3);
         o.set_rings(&[Ring { share: 0.5, rgb: 0xff0000, joined: false }, Ring { share: 0.5, rgb: 0x00ff00, joined: false }]);
         for _ in 0..40 { o.frame(0.1, 1.0, &mut p); }
         assert_eq!(o.pick(3.0, 3.0), None);
-        assert_eq!(o.pick(560.0, 350.0), None); // 影子
+        assert_eq!(o.pick(760.0, 300.0), None); // 影子
         // 从中间往左走：先里圈后外圈
-        let seen: Vec<_> = (0..150).filter_map(|i| match o.pick(480.0 - 2.0 * i as f32, 396.0) { Some(Pick::Ring(r)) => Some(r), _ => None }).collect();
+        let seen: Vec<_> = (0..150).filter_map(|i| match o.pick(680.0 - 2.0 * i as f32, 346.0) { Some(Pick::Ring(r)) => Some(r), _ => None }).collect();
         assert!(seen.first() == Some(&0) && seen.last() == Some(&1), "{seen:?}");
         for s in o.scene.suns.iter().filter(|s| s.depth < 0.0) {
             let k = o.unit();
-            let id = o.pick(560.0 + s.x / k, 380.0 - s.y / k);
+            let at = o.rays.image(len(s.x, s.y), s.depth) / len(s.x, s.y) / k;
+            let id = o.pick(760.0 + s.x * at, 330.0 - s.y * at);
             assert!(matches!(id, Some(Pick::Star(_))), "{id:?}");
         }
     }

@@ -59,8 +59,10 @@ const CLOCK: u64 = u64::MAX - 1;
 
 /// 没有状态文件的会话（`claude -p`、Codex），最后一条回复之后这么久还算在跑
 const FRESH: i64 = 90;
-/// 状态写着在忙、但这么久没有任何动静，就先不画，有回复再回来
+/// 状态写着在忙、但这么久没有任何动静，就当它在等着，有回复再亮起来
 const STALE: i64 = 600;
+/// 答完以后等这么久还没有下文，就算结束了
+const REST: i64 = 600;
 /// 主会话已经空闲、子代理没写收工：可能是后台的，也可能是被打断的，只等这么久
 const ALONE: i64 = 180;
 /// 找名字时看日志末尾这么多
@@ -914,6 +916,7 @@ impl Live {
         let now = crate::now() as i64;
         let mut next: Option<i64> = None;
         let mut on: HashMap<u16, bool> = HashMap::new();
+        let mut rest: HashSet<u16> = HashSet::new();
         let soon = |next: &mut Option<i64>, end: i64| *next = Some(next.map_or(end, |n| n.min(end)));
         for p in self.procs.values() {
             let s = self.day.find(p.id);
@@ -934,8 +937,11 @@ impl Live {
             }
             let end = p.at.max(it.last) + STALE;
             let busy = p.busy && now < end;
-            if busy {
-                soon(&mut next, end);
+            // 答完了在等人，或者忙得太久没有动静：恒星暗着留一阵
+            let leave = if busy { end } else { p.at.max(it.last) + REST + if p.busy { STALE } else { 0 } };
+            if now < leave {
+                soon(&mut next, leave);
+                rest.insert(s);
             }
             *on.entry(s).or_default() |= busy;
         }
@@ -956,18 +962,21 @@ impl Live {
             }
         }
         for (i, s) in self.day.sessions.iter_mut().enumerate() {
-            let run = on.get(&(i as u16)).copied().unwrap_or_else(|| {
-                let end = s.last + FRESH;
-                let fresh = now < end && self.closed.get(&s.id).is_none_or(|t| *t < s.last);
-                if fresh {
+            let n = i as u16;
+            let busy = on.get(&n).copied().unwrap_or_else(|| {
+                // 没有进程可查，只能看最近有没有回复；退出了的马上算结束
+                let end = s.last + if now < s.last + FRESH { FRESH } else { REST };
+                if now < end && self.closed.get(&s.id).is_none_or(|t| *t < s.last) {
                     soon(&mut next, end);
+                    rest.insert(n);
                 }
-                fresh
-            }) || helped.contains(&(i as u16));
-            s.run = if !run { 0 } else if s.run > 0 { s.run } else { now };
+                now < s.last + FRESH && rest.contains(&n)
+            }) || helped.contains(&n);
+            s.run = if !busy && !rest.contains(&n) { 0 } else if s.run > 0 { s.run } else { now };
+            s.idle = s.run > 0 && !busy;
         }
         // 在画面上的，速率到时候要归零
-        let show = self.paces.iter().filter(|p| self.day.find(*p.0).is_some_and(|i| self.day.sessions[i as usize].run > 0)).map(|p| p.1);
+        let show = self.paces.iter().filter(|p| self.day.find(*p.0).is_some_and(|i| self.day.sessions[i as usize].busy())).map(|p| p.1);
         for p in show.chain(self.agents.values().filter(|a| a.on).map(|a| &a.pace)) {
             let end = p.until().ceil() as i64;
             if end > now {
@@ -1016,10 +1025,10 @@ pub fn check() -> Result<(), String> {
     scan::trim();
     let (a, b) = (l.day.total(), l.report.view);
     println!("{}", l.report);
-    println!("会话 {}，在跑 {}，有名字 {}，归不出会话的用量 {:?}", l.day.sessions.len(), l.day.sessions.iter().filter(|s| s.run > 0).count(), l.day.sessions.iter().filter(|s| s.rank > 1).count(), l.day.sum(|s| s == NONE));
+    println!("会话 {}，在跑 {}，在等人 {}，有名字 {}，归不出会话的用量 {:?}", l.day.sessions.len(), l.day.sessions.iter().filter(|s| s.busy()).count(), l.day.sessions.iter().filter(|s| s.idle).count(), l.day.sessions.iter().filter(|s| s.rank > 1).count(), l.day.sum(|s| s == NONE));
     println!("今天：会话表 {} token ${:.6}，主窗口 {} token ${:.6}，{}", a.tok, a.usd, b.tok, b.usd, if a.tok == b.tok && (a.usd - b.usd).abs() < 1e-6 { "一致" } else { "不一致" });
     let speed = |id: u64| l.rate(id).1.map_or("—".into(), |v| format!("{v:.0}"));
-    let stars: Vec<String> = l.day.sessions.iter().filter(|s| s.run > 0).map(|s| speed(s.id)).collect();
+    let stars: Vec<String> = l.day.sessions.iter().filter(|s| s.busy()).map(|s| speed(s.id)).collect();
     let around: Vec<String> = l.agents.iter().filter(|a| a.1.on).map(|(k, a)| format!("{} ${:.2} {} t/s", a.kind, a.usd, speed(*k))).collect();
     println!("在跑的会话 t/s：{stars:?}；子代理：{around:?}；平常一天 ${:.0}，黑洞大小 {:.3}", l.usual(), look::bulk(a.usd, l.usual()));
     let mut each: Vec<u64> = (0..l.day.sessions.len() as u16).map(|i| l.day.sum(|s| s == i).tok).collect();
@@ -1117,8 +1126,9 @@ mod tests {
         let mut l = live(&d, now, Files::default());
         let on = |l: &mut Live, n: &str| {
             l.running();
-            l.day.find(id_of(n)).is_some_and(|i| l.day.sessions[i as usize].run > 0)
+            l.day.find(id_of(n)).is_some_and(|i| l.day.sessions[i as usize].busy())
         };
+        let waits = |l: &Live, n: &str| l.day.find(id_of(n)).is_some_and(|i| l.day.sessions[i as usize].idle);
         assert!(on(&mut l, "a")); // 没有状态文件，刚有回复
         let mut child = std::process::Command::new("sleep").arg("0.4").spawn().unwrap();
         let say = |id: &str, st: &str, t: i64| {
@@ -1128,7 +1138,17 @@ mod tests {
         };
         fs::write(d.join("sessions/1.key"), "x").unwrap();
         say("a", "idle", now);
-        assert!(l.poll().status && !on(&mut l, "a"));
+        assert!(l.poll().status && !on(&mut l, "a") && waits(&l, "a")); // 答完了，暗着等
+        let since = l.day.sessions[0].run;
+        // 等太久就算结束
+        l.day.sessions[0].last -= REST;
+        say("a", "idle", now - REST);
+        l.poll();
+        assert!(!on(&mut l, "a") && !waits(&l, "a") && l.day.sessions[0].run == 0);
+        l.day.sessions[0].last += REST;
+        say("a", "idle", now);
+        l.poll();
+        assert!(!on(&mut l, "a") && waits(&l, "a") && since > 0);
         say("a", "busy", now);
         assert!(l.poll().status && on(&mut l, "a"));
         // 还没有回复的新会话也有；忙了很久没动静的不算
@@ -1138,13 +1158,16 @@ mod tests {
         assert_eq!(l.day.sessions[1].name(0).split(' ').next(), Some("demo"));
         say("n", "busy", now - STALE - 5);
         l.poll();
-        assert!(!on(&mut l, "n"));
+        assert!(!on(&mut l, "n") && waits(&l, "n")); // 也许是个很长的命令：先暗着
+        say("n", "busy", now - STALE - REST - 5);
+        l.poll();
+        assert!(!on(&mut l, "n") && !waits(&l, "n"));
         say("n", "busy", now);
         l.poll();
         assert!(on(&mut l, "n") && l.running().is_some());
         // 进程没了，状态文件还写着在忙
         child.wait().unwrap();
-        assert!(l.poll().status && !on(&mut l, "n"));
+        assert!(l.poll().status && !on(&mut l, "n") && !waits(&l, "n")); // 关掉的不等
         assert_eq!(l.poll().events, 0);
         fs::remove_dir_all(d).unwrap();
     }
@@ -1186,7 +1209,7 @@ mod tests {
         state("idle");
         l.poll();
         l.running();
-        assert!(l.agents[&key].on && l.day.sessions[0].run > 0);
+        assert!(l.agents[&key].on && l.day.sessions[0].busy());
         // 主会话空闲时，没写收工的只留一小会儿
         l.agents.get_mut(&key).unwrap().last -= ALONE;
         l.running();
@@ -1199,7 +1222,7 @@ mod tests {
         fs::write(&meta, r#"{"agentType":"Explore","description":"x","finished":true}"#).unwrap();
         assert!(l.poll().status);
         l.running();
-        assert!(!l.agents[&key].on && l.day.sessions[0].run == 0);
+        assert!(!l.agents[&key].on && l.day.sessions[0].idle);
         // 又被叫起来：先有请求行；这次以 end_turn 收尾
         append(&log, &ask("q2", now));
         l.poll();

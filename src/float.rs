@@ -73,11 +73,14 @@ extern "C" {
     fn timerfd_settime(fd: c_int, f: c_int, new: *const [i64; 4], old: P) -> c_int;
     fn read(fd: c_int, b: *mut c_void, n: usize) -> isize;
     fn signal(n: c_int, h: usize) -> usize;
+    fn kill(pid: c_int, n: c_int) -> c_int;
 }
 
 /// 中号时画面和底下一栏的大小
-const W: f64 = 560.0;
-const H: f64 = 380.0;
+const W: f64 = 760.0;
+const H: f64 = 330.0;
+/// 0.3.0 及以前的大小，读旧的位置时把画面中心留在原地
+const OLD: (f64, f64) = (560.0, 380.0);
 const FOOT: f64 = 54.0;
 const SIZES: [f64; 3] = [0.7, 1.0, 1.35];
 /// 数字滚一次多少秒
@@ -282,13 +285,13 @@ impl F {
         let Some(live) = &self.live else { return false };
         let new = look::look(&live.day);
         let rings = self.look.rings.len() != new.rings.len() || self.look.rings.iter().zip(&new.rings).any(|(a, b)| (a.share, a.rgb, a.joined) != (b.share, b.rgb, b.joined));
-        let stars = self.look.stars.len() != new.stars.len() || self.look.stars.iter().zip(&new.stars).any(|(a, b)| (a.id, a.rgb, a.size, a.ring) != (b.id, b.rgb, b.size, b.ring));
+        let stars = self.look.stars.len() != new.stars.len() || self.look.stars.iter().zip(&new.stars).any(|(a, b)| (a.id, a.rgb, a.size, a.ring, a.idle) != (b.id, b.rgb, b.size, b.ring, b.idle));
         let around = look::planets(&live.day, live.agents.iter());
         let planets = self.planets.len() != around.len() || self.planets.iter().zip(&around).any(|(a, b)| (a.id, a.star, a.rgb, a.size) != (b.id, b.star, b.rgb, b.size));
         // 谁在流、多快。在流但还没量到过的，带子照常动，只是不写数字
         let mut flow: HashMap<u64, (f32, Option<f32>)> = HashMap::new();
         for id in new.stars.iter().map(|s| s.id).chain(around.iter().map(|p| p.id)) {
-            let (on, v) = live.rate(id);
+            let (on, v) = if new.stars.iter().any(|s| s.id == id && s.idle) { (false, None) } else { live.rate(id) };
             flow.insert(id, (if on { v.unwrap_or(GUESS) } else { 0.0 }, v));
         }
         let total = live.day.total();
@@ -452,6 +455,9 @@ impl F {
                 }));
                 if let Some(s) = day.sessions.get(it.of[0] as usize).filter(|_| !it.other) {
                     all.extend(self.speed_row(s.id));
+                    if s.idle {
+                        all.push((None, tr("答完了，在等你", "Done, waiting for you").into(), String::new()));
+                    }
                 }
                 Some(all)
             }
@@ -529,7 +535,7 @@ impl F {
         self.last = Some(now);
         self.stats.since.get_or_insert(now);
         self.stats.frames += 1;
-        let goal = if self.look.stars.is_empty() { 0.0 } else { 1.0 + self.heat.min(1.0) };
+        let goal = if !self.busy() { 0.0 } else { 1.0 + self.heat.min(1.0) };
         self.heat *= (-dt as f32 / 3.0).exp();
         self.speed += (goal - self.speed) * (1.0 - (-dt as f32 * 2.5).exp());
         if goal == 0.0 && self.speed < 0.02 {
@@ -607,6 +613,10 @@ impl F {
         }
     }
 
+    /// 有会话在跑。都在等人的话画面停住
+    fn busy(&self) -> bool {
+        self.look.stars.iter().any(|s| !s.idle)
+    }
     fn paused(&self) -> bool {
         self.locked || self.hidden
     }
@@ -641,7 +651,7 @@ impl F {
     }
 
     fn keep(&self) {
-        let _ = std::fs::write(file("usage.float"), format!("{} {} {} {}\n", self.pos.0, self.pos.1, self.size, self.fixed as u8));
+        let _ = std::fs::write(file("usage.float"), format!("{} {} {} {} {W}\n", self.pos.0, self.pos.1, self.size, self.fixed as u8));
     }
 }
 
@@ -943,7 +953,7 @@ fn digest(b: Batch, why: &'static str) {
         if b.rolled {
             m.draw_foot();
         }
-        if go || !m.look.stars.is_empty() && !m.want {
+        if go || m.busy() && !m.want {
             m.go();
         }
     });
@@ -1073,6 +1083,26 @@ unsafe extern "C" fn on_down(_: P, e: P, _: P) -> c_int {
         me(|m| m.press = (!m.fixed).then_some((x, y)));
     }
     1
+}
+
+const LOCKED: &str = "usage.float.lock";
+/// 主窗口上的按钮：没开就打开，开着就收起来
+pub fn toggle() -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    if crate::scan::lock(&file(LOCKED))?.is_none() {
+        let pid = std::fs::read_to_string(file(LOCKED)).ok().and_then(|s| s.trim().parse::<c_int>().ok()).filter(|p| *p > 1);
+        // 编号可能是旧的：确认真的是悬浮窗才动它
+        let ours = |p: &c_int| std::fs::read(format!("/proc/{p}/cmdline")).is_ok_and(|c| c.split(|b| *b == 0).any(|a| a == b"--float"));
+        if let Some(p) = pid.filter(ours) {
+            // SAFETY: 只是发一个信号；悬浮窗收到后存好位置再退出。
+            unsafe { kill(p, 15) };
+        }
+        return Ok(());
+    }
+    let mut c = std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+    let mut child = c.arg("--float").process_group(0).stdin(std::process::Stdio::null()).spawn().map_err(|e| e.to_string())?;
+    std::thread::spawn(move || child.wait()); // 不留僵尸进程
+    Ok(())
 }
 
 /// 打开主窗口；已经开着的话它自己会切过去
@@ -1244,10 +1274,11 @@ unsafe extern "C" fn on_destroy(_: P, _: P) {
 }
 
 pub fn run(stats: bool) -> Result<(), String> {
-    let Some(_only) = crate::scan::lock(&file("usage.float.lock"))? else {
+    let Some(_only) = crate::scan::lock(&file(LOCKED))? else {
         open(); // 已经开着：再点一次图标就是想看主窗口
         return Ok(());
     };
+    let _ = std::fs::write(file(LOCKED), std::process::id().to_string()); // 主窗口上的按钮靠它找到这里
     if let Some(v) = std::env::var_os("GDK_BACKEND") {
         std::env::set_var("CLAUDE_USAGE_BACKEND", v); // 打开主窗口时还给它
     }
@@ -1329,7 +1360,9 @@ pub fn run(stats: bool) -> Result<(), String> {
             g_dbus_connection_signal_subscribe(bus, n, n, c"ActiveChanged".as_ptr(), null(), null(), 0, on_lock, null_mut(), None);
         }
         let first = screens().first().copied().unwrap_or([0, 0, 1920, 1080]);
-        let at = if old.len() >= 2 { (old[0], old[1]) } else { (first[0] + first[2] - d.0 as c_int - 40, first[1] + 40) };
+        let at = if old.len() >= 2 {
+            moved_from(&old, me(|m| m.k()))
+        } else { (first[0] + first[2] - d.0 as c_int - 40, first[1] + 40) };
         place(w, at);
         gtk_widget_show_all(w);
         me(|m| m.shape());
@@ -1350,9 +1383,22 @@ pub fn run(stats: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// 存着的位置。旧版的窗口不是这个大小，挪一下让黑洞留在原地
+fn moved_from(old: &[c_int], k: f64) -> (c_int, c_int) {
+    let (dx, dy) = if old.len() < 5 { ((OLD.0 - W) / 2.0 * k, (OLD.1 - H) / 2.0 * k) } else { (0.0, 0.0) };
+    (old[0] + dx.round() as c_int, old[1] + dy.round() as c_int)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_places_keep_the_hole_where_it_was() {
+        assert_eq!(moved_from(&[1000, 40, 1, 0], 1.0), (900, 65));
+        assert_eq!(moved_from(&[1000, 40, 2, 0], 1.35), (865, 74));
+        assert_eq!(moved_from(&[1000, 40, 1, 0, 760], 1.0), (1000, 40));
+    }
 
     #[test]
     fn frames_follow_the_screen_but_never_exceed_sixty() {

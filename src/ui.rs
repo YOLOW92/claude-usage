@@ -1125,10 +1125,14 @@ unsafe extern "C" fn on_key(_: P, ev: P, _: P) -> c_int {
 fn name() -> &'static str {
     tr("Claude 用量", "Claude Usage")
 }
-thread_local!(static BUTTONS: Cell<[P; 2]> = const { Cell::new([null_mut(); 2]) });
+thread_local!(static BUTTONS: Cell<[P; 3]> = const { Cell::new([null_mut(); 3]) });
 /// 标题栏上的字，换语言时重写一遍
 unsafe fn say(win: P, bar: P) {
-    let [btn, word] = BUTTONS.get();
+    let [btn, word, hole] = BUTTONS.get();
+    if !hole.is_null() {
+        gtk_button_set_label(hole, c(tr("黑洞", "Black hole")).as_ptr());
+        gtk_widget_set_tooltip_text(hole, c(tr("打开或收起桌面上的黑洞", "Show or hide the black hole on your desktop")).as_ptr());
+    }
     gtk_window_set_title(win, c(name()).as_ptr());
     gtk_header_bar_set_title(bar, c(name()).as_ptr());
     gtk_widget_set_tooltip_text(btn, c(tr("立即更新", "Update now")).as_ptr());
@@ -1149,6 +1153,11 @@ unsafe extern "C" fn on_lang(_: P, _: P) {
     play();
 }
 
+unsafe extern "C" fn on_hole(_: P, _: P) {
+    if let Err(e) = crate::float::toggle() {
+        eprintln!("{e}");
+    }
+}
 unsafe extern "C" fn on_reload(_: P, _: P) {
     start_refresh(None);
 }
@@ -1184,10 +1193,21 @@ unsafe extern "C" fn on_activate(app: P, _: P) {
     let btn = crate::bar::button(crate::bar::REFRESH, c"image-button");
     let word = gtk_button_new_with_label(c"".as_ptr());
     connect(word, c"clicked", on_lang as *const ());
-    BUTTONS.set([btn, word]);
+    // 没有 X11 兼容层就开不了悬浮窗，不放这个按钮
+    let hole = if std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty()) {
+        let b = gtk_button_new_with_label(c"".as_ptr());
+        connect(b, c"clicked", on_hole as *const ());
+        b
+    } else {
+        null_mut()
+    };
+    BUTTONS.set([btn, word, hole]);
     connect(btn, c"clicked", on_reload as *const ());
     gtk_header_bar_pack_end(bar, btn);
     gtk_header_bar_pack_end(bar, word);
+    if !hole.is_null() {
+        gtk_header_bar_pack_end(bar, hole);
+    }
     say(win, bar);
     gtk_window_set_titlebar(win, bar);
 

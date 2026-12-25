@@ -78,8 +78,9 @@ pub fn look(day: &Day) -> Look {
         .filter(|(i, v)| v.tok > 0 || run(*i) > 0)
         .map(|(i, v)| (i, v.usd))
         .collect();
-    // 在跑的一定有自己的圈（恒星要落在上面），其余的金额大的优先
-    all.sort_by(|a, b| (run(b.0) > 0).cmp(&(run(a.0) > 0)).then(b.1.total_cmp(&a.1)).then(a.0.cmp(&b.0)));
+    // 有恒星的先有自己的圈（恒星要落在上面），在跑的又比在等人的优先，其余的金额大的优先
+    let rank = |s: u16| (run(s) > 0) as u8 + day.sessions[s as usize].busy() as u8;
+    all.sort_by(|a, b| rank(b.0).cmp(&rank(a.0)).then(b.1.total_cmp(&a.1)).then(a.0.cmp(&b.0)));
     let lost = day.sum(|s| s == NONE);
     let keep = if all.len() + (lost.tok > 0) as usize > MOST { MOST - 1 } else { all.len() };
     let rest = all.split_off(keep.min(all.len()));
@@ -119,7 +120,7 @@ pub fn look(day: &Day) -> Look {
         l.item.resize(l.rings.len(), n);
         if !it.other && run(it.of[0]) > 0 {
             let size = 0.6 + 0.8 * w.sqrt();
-            l.stars.push(Star { id: day.sessions[it.of[0] as usize].id, rgb: main, size: size as f32, ring: it.at });
+            l.stars.push(Star { id: day.sessions[it.of[0] as usize].id, rgb: main, size: size as f32, ring: it.at, idle: day.sessions[it.of[0] as usize].idle });
         }
     }
     l
@@ -195,6 +196,17 @@ mod tests {
         // 在跑的再小也有自己的圈，而且在最外
         assert_eq!((l.items[9].of[0], l.stars.len(), l.stars[0].ring, l.stars[0].id), (0, 1, 9, 100));
         assert!((sum(&l) - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn waiting_stars_yield_to_running_ones() {
+        let mut d = day(13, |_| 1000);
+        for s in &mut d.sessions {
+            (s.run, s.idle) = (9, true);
+        }
+        d.sessions[12].idle = false;
+        let l = look(&d);
+        assert_eq!((l.stars.len(), l.stars.iter().filter(|s| !s.idle).map(|s| s.id).collect::<Vec<_>>()), (9, vec![112]));
     }
 
     #[test]
