@@ -30,12 +30,13 @@ const B_CRIT: f32 = 5.196_152; // 光子环的撞击参数 3√3
 const B_DISK: f32 = 13.2; // 盘面的像不会超出这个半径
 const SPAN: f32 = 45.5; // 画面半宽
 const ASPECT: f32 = 960.0 / 300.0; // 画布比这更扁时按高度定大小，恒星轨道不会出界
-const INC: f32 = 77.0 * PI / 180.0; // 视线和盘面法线的夹角
-const ROLL: f32 = -0.09; // 整个画面歪一点
-const EYE: f32 = 84.0; // 恒星近大远小用的相机距离
+/// 镜头绕着黑洞缓缓游动：视线和盘面法线的夹角、画面歪多少，各自的中间值、摆幅（弧度）和一个来回多少秒
+const INC: (f32, f32, f64) = (72.0 * PI / 180.0, 5.5 * PI / 180.0, 46.0);
+const ROLL: (f32, f32, f64) = (-0.08, 0.045, 71.0);
+const EYE: f32 = 68.0; // 近大远小用的相机距离
 const SPIN: f32 = 6.5; // 盘面角速度 SPIN·r^-1.5
-const ORBIT: f32 = 12.0; // 恒星角速度 ORBIT·r^-1.5：里圈十几秒一圈，外圈一分钟
-const WIDE: f32 = 1.72; // 恒星轨道左右拉长多少；越靠近盘越圆
+const ORBIT: f32 = 10.5; // 恒星角速度 ORBIT·r^-1.5：里圈十几秒一圈，外圈一分钟
+const WIDE: f32 = 2.05; // 恒星轨道左右拉长多少；越靠近盘越圆
 const SINK: f32 = 2.7; // 恒星从失稳到流干用多少秒
 const DRY: f32 = 1.3; // 之后气流的尾巴走完用多少秒
 const EBB: f32 = 0.72; // 掉到这时恒星快没了，气流的尾巴开始收尖
@@ -48,8 +49,8 @@ const SKY: f32 = 22.0; // 背景星点在黑洞后方多远
 pub const MAX_STARS: usize = 12;
 /// 每颗恒星的轨道：半径、两个方向的倾角（度）。半径拉得开，转得快慢才分明；先来的几颗里外错开。第一个倾角接近 16° 时会从黑洞正后方经过
 const ORBITS: [(f32, f32, f32); MAX_STARS] = [
-    (14.0, 12.0, 2.0), (20.5, 5.0, -3.0), (10.6, 15.0, 4.0), (23.6, -2.0, 2.0), (17.0, 9.0, -4.0), (12.3, -5.0, 5.0),
-    (22.0, 7.0, -1.5), (18.7, 1.0, 4.0), (15.5, -4.0, -3.0), (24.4, 4.0, 2.0), (11.4, 6.0, -5.0), (19.6, 10.0, -2.0),
+    (12.2, 12.0, 2.0), (16.6, 5.0, -3.0), (9.6, 15.0, 4.0), (18.6, -1.0, 2.0), (14.4, 9.0, -4.0), (10.8, -4.0, 5.0),
+    (17.8, 5.0, -1.5), (15.5, 1.0, 4.0), (13.3, -3.0, -3.0), (19.0, 2.0, 2.0), (10.2, 6.0, -5.0), (16.0, 8.0, -2.0),
 ];
 
 // ───────────────────────────── 对外接口 ─────────────────────────────
@@ -77,6 +78,8 @@ pub struct Hole {
     /// 盘面的采样点，从上到下分成几份，换大小时可以几个线程同时算
     blocks: [Part; PARTS],
     built: f32,
+    /// 镜头现在的角度（夹角、歪多少），和采样表是按哪个角度建的
+    cam: (f32, f32), shot: (f32, f32),
     zones: Vec<Zone>,
     lit: Option<usize>,
     rows: Rows,
@@ -118,7 +121,7 @@ impl Hole {
             avx: is_x86_feature_detected!("avx2"),
             #[cfg(not(target_arch = "x86_64"))]
             avx: false,
-            blocks: Default::default(), built: 0.0,
+            blocks: Default::default(), built: 0.0, cam: (INC.0, ROLL.0), shot: (INC.0, ROLL.0),
             zones: Vec::new(), lit: None, rows: Rows::new(silk.mean), field: Field::default(), bodies: Vec::new(), moons: Vec::new(), sky,
             clock: Clock::default(), zoom: Zoom::new(),
             bright: (1.0, 1.0), bloom: Bloom::new(w, h), tone: tone_table(), dither: dither_tile(),
@@ -246,7 +249,7 @@ impl Hole {
         };
         if let Some(p) = moon(true) { return Some(p); }
         if let Some(s) = self.scene.suns.iter().filter(|s| s.depth < 0.0 && hit(s)).min_by(|a, b| a.depth.total_cmp(&b.depth)) { return Some(Pick::Star(s.id)); }
-        let u = self.rays.cross(x / z, y / z);
+        let u = self.rays.cross(x / z, y / z, self.cam);
         for r in [1.0 / u[0].max(0.01), 1.0 / u[1].max(0.01)] {
             if r <= R_IN || r >= R_OUT { continue; }
             let (q, mut a) = ((r - R_IN) / (R_OUT - R_IN), 0.0);
@@ -465,9 +468,9 @@ struct Orb {
 /// 带子的一小段：两头的位置、法向截面、沿程参数
 #[derive(Clone, Copy)]
 struct Seg { a: Node, b: Node, rgb: [f32; 3], area: [i32; 4], lod: usize, flow: (f32, f32), beads: f32 }
-/// `a` 是绕行角度的比例，`l` 是长度的比例，`beat` 是亮纹的相位，`sx`、`sy` 是没有透镜时的位置
+/// `hard` 是把身后压暗的程度：越靠前越实。两条带子前后对调时两边都差不多，不会突然亮一截。`a` 是绕行角度的比例，`l` 是长度的比例，`beat` 是亮纹的相位，`sx`、`sy` 是没有透镜时的位置
 #[derive(Clone, Copy, Default)]
-struct Node { a: f32, sx: f32, sy: f32, x: f32, y: f32, tx: f32, ty: f32, l: f32, wide: f32, grain: f32, dens: f32, twist: f32, over: f32, beat: f32, depth: f32 }
+struct Node { a: f32, sx: f32, sy: f32, x: f32, y: f32, tx: f32, ty: f32, l: f32, wide: f32, grain: f32, dens: f32, twist: f32, over: f32, beat: f32, depth: f32, hard: f32 }
 /// 细线：行星的轨迹和它流向恒星的气流
 #[derive(Clone, Copy)]
 struct Wire { a: Node, b: Node, rgb: [f32; 3], area: [i32; 4], under: bool }
@@ -479,6 +482,12 @@ const SWEEP: f32 = 2.7; // 带子从恒星往前绕多少弧度
 const JOIN: f32 = 0.62; // 走到这里正好贴上盘的外缘，后面的一段卷进盘里
 const SILK_CUT: f32 = 1.75; // 气流画到几倍宽度
 const LENS_N: usize = 512;
+/// 离得多远（后方为正）该有多大、多亮、多冷，黑洞那里是 (1, 1, 0)
+fn depth_look(depth: f32) -> (f32, f32, f32) {
+    let d = (depth / 20.0).clamp(-1.2, 1.2);
+    if d < 0.0 { (1.0 - 0.32 * d, 1.0 - 0.18 * d, 0.0) } else { (1.0 - 0.20 * d, 1.0 - 0.42 * d, 0.45 * d) }
+}
+fn chill(c: [f32; 3], k: f32) -> [f32; 3] { [c[0] * (1.0 - 0.55 * k), c[1] * (1.0 - 0.25 * k), c[2]] }
 const SUN_CUT: f32 = 3.0; // 日冕画到几倍半径
 const PULL: f32 = 1.1; // 恒星最多被扯得多尖
 
@@ -605,9 +614,14 @@ impl Hole {
         // 采样表容得下一两个百分点的缩放（平移行号就行），差得多了才重建。
         // 只能比现在大、不能比现在小：小了的话盘的外缘会被切平
         let off = (self.built / self.zoom.now).ln();
-        if !(-0.002..=if moving { STRETCH } else { 0.01 }).contains(&off) {
+        let sway = |v: (f32, f32, f64), from: f64| v.0 + v.1 * (std::f64::consts::TAU * (self.clock.t / v.2 + from)).sin() as f32;
+        self.cam = (sway(INC, 0.0), sway(ROLL, 0.2));
+        // 镜头转得很慢：盘的外缘差出三分之一个像素才重算
+        let turned = (self.cam.0 - self.shot.0).abs().max((self.cam.1 - self.shot.1).abs()) * B_DISK * self.zoom.now / self.unit() > 0.34;
+        if turned || !(-0.002..=if moving { STRETCH } else { 0.01 }).contains(&off) {
             // 正在变大就建在前面一点，走过去的路上都够用
-            self.built = self.zoom.now * if moving && off < 0.0 && off > -0.1 { (STRETCH * 0.9).exp() } else { 1.0 };
+            if !(-0.002..=STRETCH).contains(&off) || !moving { self.built = self.zoom.now * if moving && off < 0.0 && off > -0.1 { (STRETCH * 0.9).exp() } else { 1.0 }; }
+            self.shot = self.cam;
             self.build();
         }
         if self.rows.stale { self.rows.paint(&self.zones); self.rows.stale = false; }
@@ -629,8 +643,8 @@ impl Hole {
     fn stage(&mut self) {
         let (k, z) = (self.unit(), self.zoom.now);
         let (cx, cy) = (self.w as f32 / 2.0, self.h as f32 / 2.0);
-        let (rs, rc) = ROLL.sin_cos();
-        let (si, ci) = INC.sin_cos();
+        let (rs, rc) = self.cam.1.sin_cos();
+        let (si, ci) = self.cam.0.sin_cos();
         // 盘面坐标里的方向 → 屏幕上的 右、上、朝我们
         let look = |p: [f32; 3]| { let (x, y) = (p[1], p[2] * si - p[0] * ci); [x * rc + y * rs, y * rc - x * rs, p[0] * si + p[2] * ci] };
         // 盘面坐标 → 屏幕位置和离黑洞平面的深度（后方为正），带近大远小
@@ -656,13 +670,15 @@ impl Hole {
             home[2] += high * tilt;
             let (x, y, depth, m) = project(home);
             let ball = 1.18 * b.size.0.sqrt() * mass.sqrt() * (1.0 + 0.10 * b.flare.0);
-            let rad = (ball * m * life).max(1e-3);
+            // 近的更大更亮，远的更小更暗、偏冷：比真实透视夸张一些，前后才分得开
+            let (big, bright, cold) = depth_look(depth);
+            let rad = (ball * m * big * life).max(1e-3);
             // 被扯得越厉害越亮、越尖
             let torn = smooth(0.08, 0.55, b.fall / SINK);
             let tied = b.tied();
-            let mut sun = Sun { id: b.id, x, y, depth, rad, fade: life * smooth(0.0, 0.06, mass), front: smooth(0.4, -0.4, depth), rgb: b.rgb, spin: ((t * 0.05 + b.slot as f64 * 0.37) % 100.0) as f32,
+            let mut sun = Sun { id: b.id, x, y, depth, rad, fade: life * smooth(0.0, 0.06, mass), front: smooth(0.4, -0.4, depth), rgb: chill(b.rgb, cold), spin: ((t * 0.05 + b.slot as f64 * 0.37) % 100.0) as f32,
                 pull: ((0.25 + 0.75 * b.pipe.emit) * life * tied + 0.6 * torn).min(PULL), dir: (1.0, 0.0),
-                heat: (lerp(0.26, 1.0, b.awake) + 0.35 * torn + 0.8 * b.flare.0, lerp(0.10, 1.0, b.awake) + 0.5 * torn + 1.8 * b.flare.0), boxes: [[0; 4]; 2], table: sc.lens.len(), step: 0.0 };
+                heat: ((lerp(0.26, 1.0, b.awake) + 0.35 * torn + 0.8 * b.flare.0) * bright, (lerp(0.10, 1.0, b.awake) + 0.5 * torn + 1.8 * b.flare.0) * bright * bright), boxes: [[0; 4]; 2], table: sc.lens.len(), step: 0.0 };
 
             // 带子：沿轨道方向往前绕，越来越贴着盘的外缘，再卷进自己那一圈
             let (ring, half) = self.ring_at(b.ring);
@@ -679,7 +695,7 @@ impl Hole {
                 let hide = smooth(0.0, 3.0, pd) * smooth(0.05, -0.9, p[2]) * smooth(0.0, 0.12, near);
                 // 正好从黑洞背后擦过的一小段会被摊到整个光环上，淡得看不见
                 let clear = lerp(1.0, smooth(0.1, 1.5 * z.max(0.3), rho), smooth(1.0, 4.0, pd) * (near > 0.0) as u8 as f32);
-                Node { a, x: cx + px * at, y: cy - py * at, sx: px / k, sy: py / k, over: 1.0 - hide, depth: pd, wide: pm, dens: clear, ..Node::default() }
+                Node { a, x: cx + px * at, y: cy - py * at, sx: px / k, sy: py / k, over: 1.0 - hide, depth: pd, wide: pm * depth_look(pd).0, dens: clear * depth_look(pd).1, hard: smooth(7.0, -8.0, pd), ..Node::default() }
             };
             let mut pts: Vec<Node> = Vec::with_capacity(KNOTS + 41);
             if tied > 0.0 { for i in 0..KNOTS {
@@ -817,7 +833,7 @@ impl Hole {
             for m in self.moons.iter().filter(|m| m.star == b.id && m.life > 0.0) { self.stage_moon(&mut sc, m, b, home, ball, depth, &look, &project, &image); }
         }
         self.field.seal();
-        self.sky.arcs(&mut sc.arcs, &self.rays, t, z, smooth(0.0, 1.0, self.clock.dawn), k, w, h, self.scale);
+        self.sky.arcs(&mut sc.arcs, &self.rays, self.cam.0 - INC.0, t, z, smooth(0.0, 1.0, self.clock.dawn), k, w, h, self.scale);
 
         // 前后关系：远的恒星一组垫在盘面下，从近到远；带子和近的恒星一组盖在上面，从远到近
         let n = h.div_ceil(STRIP);
@@ -1021,9 +1037,9 @@ impl Rays {
         (lo + hi) * 0.5
     }
     /// 屏幕上一点（单位 M）的光线两次穿过盘面时的 1/r
-    fn cross(&self, x: f32, y: f32) -> [f32; 2] {
-        let (rs, rc) = ROLL.sin_cos();
-        let (si, ci) = INC.sin_cos();
+    fn cross(&self, x: f32, y: f32, cam: (f32, f32)) -> [f32; 2] {
+        let (rs, rc) = cam.1.sin_cos();
+        let (si, ci) = cam.0.sin_cos();
         let (x, y) = (x * rc - y * rs, x * rs + y * rc);
         let b = len(x, y).max(1e-6);
         let p = (ci * b).atan2_(-y * si);
@@ -1090,8 +1106,8 @@ impl Hole {
         out.blocks.clear();
         out.under.clear();
         out.cuts.clear();
-        let (rs, rc) = ROLL.sin_cos();
-        let (si, ci) = INC.sin_cos();
+        let (rs, rc) = self.shot.1.sin_cos();
+        let (si, ci) = self.shot.0.sin_cos();
         let (cx, cy) = (self.w as f32 / 2.0, self.h as f32 / 2.0);
         let reach = B_DISK / k + 1.0;
         let ramp = L::load(&[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
@@ -1445,12 +1461,14 @@ impl Sky {
         let dots = r.chunks_exact(6).map(|v| {
             let lum = 0.10 + 0.9 * v[3].powi(7);
             let tint = [[0.72, 0.84, 1.0], [1.0, 0.95, 0.88], [0.86, 0.90, 1.0], [1.0, 0.88, 0.76]][(v[4] * 3.99) as usize];
-            Dot { x: v[0], y: v[1], speed: 0.75 + 0.5 * v[2], size: 0.50 + 0.38 * v[3].powi(4) + 0.1 * v[5], rgb: tint.map(|c: f32| c * lum) }
+            // 三层：大多很远、几乎不动，少数近处的又大又快。层次靠快慢不同显出来
+            let near = if v[5] < 0.70 { 0.0 } else if v[5] < 0.93 { 1.0 } else { 2.0 };
+            Dot { x: v[0], y: v[1], speed: [0.35, 1.3, 3.6][near as usize] * (0.85 + 0.3 * v[2]), size: (0.46 + 0.36 * v[3].powi(4)) * (1.0 + 0.45 * near), rgb: tint.map(|c: f32| c * (lum * (0.8 + 0.35 * near)).min(1.3)) }
         }).collect();
         Sky { dots }
     }
     /// `z` 是黑洞现在的大小，扭曲跟着它走；`show` 是淡入
-    fn arcs(&self, out: &mut Vec<Arc>, rays: &Rays, t: f64, z: f32, show: f32, k: f32, w: usize, h: usize, scale: f32) {
+    fn arcs(&self, out: &mut Vec<Arc>, rays: &Rays, pitch: f32, t: f64, z: f32, show: f32, k: f32, w: usize, h: usize, scale: f32) {
         let (fw, fh) = (w as f32, h as f32);
         if show <= 0.0 { return; }
         // 屏幕半径 → 光线在星空那个深度的位置（负数是对面的像），单调；每颗星点二分反查。近黑洞处取得密
@@ -1466,10 +1484,13 @@ impl Sky {
         for d in &self.dots {
             // 星空缓缓横移，经过黑洞时弧线就跟着流动
             let u = (d.x as f64 + t * 0.0042 * d.speed as f64).rem_euclid(1.0) as f32 - 0.5;
-            let (x, y) = (u * fw * 1.25 * k, (d.y - 0.5 + 0.03 * (u * 3.0).sin()) * fh * 1.25 * k);
+            // 镜头抬高压低时，近处的星点挪得多
+            let (x, y) = (u * fw * 1.25 * k, ((d.y - 0.5 + 0.03 * (u * 3.0).sin()) * fh * 1.25) * k + pitch * d.speed * 9.0);
             let rho = len(x, y).max(0.02);
             let (ex, ey) = (x / rho, y / rho);
             for (flip, (b, slope)) in [(1.0, find(rho)), (-1.0, find(-rho))] {
+                // 近处的在黑洞前面，光不经过黑洞，不弯
+                let (b, slope) = if d.speed < 2.5 { (b, slope) } else if flip > 0.0 { (rho, 1.0) } else { continue };
                 let (ex, ey) = (ex * flip, ey * flip);
                 let (px, py, bp) = (ex * b / k, -ey * b / k, b / k);
                 // 向四周淡出，看不出窗口边界
@@ -2017,6 +2038,7 @@ fn stream<L: Lanes, const TURN: bool>(s: &mut [Cell], v: &View, g: &Seg, tex: &[
     let m8 = Line::<L>::new(a.beat, b.beat);
     let m9 = Line::<L>::new(a.dens, b.dens);
     let m10 = Line::<L>::new(a.over, b.over);
+    let m11 = Line::<L>::new(a.hard, b.hard);
     let (ax, ay, atx, aty) = (L::f(a.x), L::f(a.y), L::f(a.tx), L::f(a.ty));
     let (bx, by, btx, bty) = (L::f(b.x), L::f(b.y), L::f(b.tx), L::f(b.ty));
     let hue = [0, 1, 2].map(|i| (L::f(g.rgb[i]), L::f([1.0, 0.93, 0.84][i]) - L::f(g.rgb[i])));
@@ -2074,7 +2096,7 @@ fn stream<L: Lanes, const TURN: bool>(s: &mut [Cell], v: &View, g: &Seg, tex: &[
             let al = L::load(&d.a);
             let vis = one - al * (one - m10.at(t));
             // 比发光的部分宽一圈，把身后的亮光压暗：从盘和别的带子前面掠过时轮廓清楚
-            let solid = L::min(dens * L::f(3.0), one) * vis;
+            let solid = L::min(dens * L::f(3.0), one) * vis * m11.at(t);
             let keep = one - e2 * solid * L::f(0.66);
             let e = lum * vis * gain;
             for i in 0..3 {
@@ -2782,7 +2804,7 @@ mod tests {
         for _ in 0..40 { o.frame(0.05, 1.0, &mut p); }
         let mut v: Vec<(f32, f64)> = o.bodies.iter().zip(old).map(|(b, a)| (ORBITS[b.slot].0, (b.phase - a).rem_euclid(std::f64::consts::TAU))).collect();
         v.sort_by(|a, b| a.0.total_cmp(&b.0));
-        assert!(v.windows(2).all(|w| w[0].1 > w[1].1 * 1.02) && v[0].1 > v[11].1 * 3.0, "{v:?}");
+        assert!(v.windows(2).all(|w| w[0].1 > w[1].1 * 1.02) && v[0].1 > v[11].1 * 2.6, "{v:?}");
     }
 
     /// 各种大小下，恒星带着行星绕满一圈（经过正面、背面）都不越界、不跳变；带子始终连着恒星和盘
