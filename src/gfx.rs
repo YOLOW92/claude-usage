@@ -118,6 +118,21 @@ impl Layer {
             Layer { surf, w: pw, h: ph }
         }
     }
+    /// 每帧都要整张贴到窗口 `win`（GdkWindow）上的图：像素放在和 X 服务器共用的内存里，贴的时候不用再拷一遍。
+    /// 要不到共用内存就是普通的图
+    pub fn shared(win: P, w: f64, h: f64, scale: f64) -> Self {
+        let (pw, ph) = ((w * scale).ceil().max(1.0) as usize, (h * scale).ceil().max(1.0) as usize);
+        // SAFETY: win 是已经显示的窗口；返回的图归 Layer。不合用（出错、行距对不上）就释放掉另建。
+        unsafe {
+            let surf = gdk_window_create_similar_image_surface(win, 0, pw as c_int, ph as c_int, 1);
+            if !cairo_image_surface_get_data(surf).is_null() && cairo_image_surface_get_stride(surf) as usize == pw * 4 {
+                cairo_surface_set_device_scale(surf, scale, scale);
+                return Layer { surf, w: pw, h: ph };
+            }
+            cairo_surface_destroy(surf);
+        }
+        Layer::new(w, h, scale, false)
+    }
     /// 旧图尺寸正好就接着用（内容由调用方整个盖掉）
     pub fn reuse(old: Option<Layer>, w: f64, h: f64, scale: f64) -> Self {
         let size = |v: f64| (v * scale).ceil().max(1.0) as usize;

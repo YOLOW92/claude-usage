@@ -14,7 +14,6 @@ mod price;
 mod scan;
 mod seen;
 mod store;
-mod tags;
 mod bar;
 mod ffi;
 mod ui;

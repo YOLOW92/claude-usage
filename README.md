@@ -10,7 +10,8 @@ See how many tokens Claude Code and Codex used, and what that would cost at API 
 
 - **The black hole is today.** It starts each day as a dot and grows with your usage, measured against your recent daily average. At midnight it collapses into a small star, and the last six days stay in a row below.
 - **Each ring is a session**, as wide as its share of today's cost. The hue shows the model.
-- **Each star is a running session** in orbit. A ribbon of gas connects it to the hole, and flares when a reply lands. The label is output speed in tokens per second.
+- **Each star is a running session** in orbit. A new one flies in from outside the picture, swings around the hole and is captured. Inner orbits are faster. A ribbon of gas connects it to the hole, and flares when a reply lands.
+- **The line below** shows today's cost, today's tokens, and how fast that total grew over the last minute, cache included. Hover a star for its own output speed.
 - **A dim star is waiting for you.** When a session finishes its reply, its ribbon drains away and the star dims. It lights up again when you answer.
 - **Closed sessions are swallowed.** The star is stretched, torn into a stream and wound into the disk. This also happens after about 10 minutes of waiting.
 - **Each planet is a running subagent**, circling the star of its session. When the subagent finishes, the planet spirals into that star, and the flash travels down the ribbon.
@@ -41,9 +42,9 @@ A 16-core Linux PC, with Claude Code logs. The full window was measured at about
 
 | | |
 |---|---|
-| Black hole, one frame (760×330, 2 sessions, one thread, no GPU) | about 1.8 ms |
-| Same, large size (1026×446) with 8 sessions at once | about 5 ms |
-| Frame rate on a 144 Hz screen | 48 fps |
+| Black hole, one frame (960×300, 2 sessions, one thread, no GPU) | about 1.5 ms |
+| Same, large size (1296×405) with 8 sessions at once | about 4 ms, 14% of one core |
+| Frame rate | up to 30 fps |
 | Black hole when nothing runs, or all sessions wait | no CPU use, no wakeups |
 | Full window, launch to numbers on screen | about 120 ms |
 | One animation frame (20,000 particles, one thread, no GPU) | about 0.7 ms |

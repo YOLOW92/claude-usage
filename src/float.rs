@@ -11,11 +11,10 @@ use crate::hole::{Hole, Pick, Planet};
 use crate::lang::tr;
 use crate::live::{Batch, Live};
 use crate::look::{self, Look};
-use crate::tags::Tags;
 use crate::ui::{connect, connect_with};
 use crate::view;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::ptr::{null, null_mut};
 use std::sync::Mutex;
@@ -77,14 +76,14 @@ extern "C" {
 }
 
 /// 中号时画面和底下一栏的大小
-const W: f64 = 760.0;
-const H: f64 = 330.0;
-/// 0.3.0 及以前的大小，读旧的位置时把画面中心留在原地
-const OLD: (f64, f64) = (560.0, 380.0);
+const W: f64 = 960.0;
+const H: f64 = 300.0;
 const FOOT: f64 = 54.0;
 const SIZES: [f64; 3] = [0.7, 1.0, 1.35];
 /// 数字滚一次多少秒
 const ROLL: f64 = 0.7;
+/// 有会话在跑时，底下的速率隔这么久重算一次
+const RETITLE: Duration = Duration::from_secs(3);
 /// 在回答、但还没量到过速率时，带子按这么快动
 const GUESS: f32 = 100.0;
 /// 不透明度超过这个才算有内容
@@ -115,8 +114,6 @@ struct Stats {
     frames: u64,
     engine: (f64, f64),
     paint: (f64, f64, u64),
-    /// 带子上的字，已包含在 engine 里
-    tags: (f64, f64),
     since: Option<Instant>,
     all: u64,
     ctxt: u64,
@@ -136,14 +133,12 @@ impl Stats {
         let secs = self.since.map_or(0.0, |t| t.elapsed().as_secs_f64());
         let (n, p) = (self.frames.max(1) as f64, self.paint.2.max(1) as f64);
         eprintln!(
-            "[{:8.2}s] {head}：{} 帧 / {secs:.2}s（{:.1} fps），引擎 {:.2}/{:.2} ms（其中写字 {:.3}/{:.3}），绘制 {} 次 {:.2}/{:.2} ms（平均/最长），主线程切换 {}，唤醒 {:?}",
+            "[{:8.2}s] {head}：{} 帧 / {secs:.2}s（{:.1} fps），引擎 {:.2}/{:.2} ms，绘制 {} 次 {:.2}/{:.2} ms（平均/最长），主线程切换 {}，唤醒 {:?}",
             self.t0.map_or(0.0, |t| t.elapsed().as_secs_f64()),
             self.frames,
             if secs > 0.0 { self.frames as f64 / secs } else { 0.0 },
             self.engine.0 / n,
             self.engine.1,
-            self.tags.0 / n,
-            self.tags.1,
             self.paint.2,
             self.paint.0 / p,
             self.paint.1,
@@ -152,7 +147,7 @@ impl Stats {
         );
         self.ctxt = ctxt;
         self.all += self.frames;
-        (self.frames, self.engine, self.tags, self.paint, self.since) = (0, (0.0, 0.0), (0.0, 0.0), (0.0, 0.0, 0), None);
+        (self.frames, self.engine, self.paint, self.since) = (0, (0.0, 0.0), (0.0, 0.0, 0), None);
         self.why.clear();
     }
 }
@@ -209,9 +204,6 @@ struct F {
     planets: Vec<Planet>,
     flow: HashMap<u64, (f32, Option<f32>)>,
     bulk: f32,
-    /// 带子上的字，和它们上一帧占的地方
-    tags: Tags,
-    tagged: Option<Box4>,
     texts: Option<Texts>,
     font: CString,
     /// 大小档、屏幕缩放倍数、锁定
@@ -223,6 +215,8 @@ struct F {
     speed: f32,
     heat: f32,
     line: Roll,
+    meter: Meter,
+    titled: Option<Instant>,
     foot_w: f64,
     hover: Hover,
     mouse: (f64, f64),
@@ -280,6 +274,17 @@ impl F {
         self.bulk = 0.0;
     }
 
+    /// 重写底下一行。速率随时间落回去，所以有人在跑时隔几秒也要叫一次
+    fn title(&mut self) -> bool {
+        let Some(live) = &self.live else { return false };
+        let total = live.day.total();
+        let now = self.stats.t0.map_or(0.0, |t| t.elapsed().as_secs_f64());
+        self.titled = Some(Instant::now());
+        self.meter.add(now, total.tok);
+        let speed = self.meter.rate(now).filter(|_| self.busy());
+        self.line.to(headline(total, speed))
+    }
+
     /// 数据变了：重排圈、恒星和行星，换数字。没有变化就什么都不碰，免得引擎白动。
     fn sync(&mut self) -> bool {
         let Some(live) = &self.live else { return false };
@@ -317,7 +322,7 @@ impl F {
                 h.set_rate(*id, v.0);
             }
         }
-        let rolled = self.line.to(amount(total));
+        let rolled = self.title();
         if self.hover != Hover::No && (rings || rolled || planets || flows) {
             self.point(true);
         }
@@ -543,7 +548,7 @@ impl F {
         }
         let mut more = false;
         if let (Some(h), Some(img)) = (&mut self.hole, &mut self.scene) {
-            if self.speed > 0.0 || !h.still() || self.tags.moving() {
+            if self.speed > 0.0 || !h.still() {
                 let (w, all) = (img.w, img.h);
                 let r = h.frame(dt as f32, self.speed, img.pixels());
                 img.dirty();
@@ -552,9 +557,11 @@ impl F {
                     let s = self.scale;
                     self.queue(r.map(|v| v as f64 / s));
                 }
-                self.write(dt);
             }
-            more = self.speed > 0.0 || !self.hole.as_ref().unwrap().still() || self.tags.moving();
+            more = self.speed > 0.0 || !self.hole.as_ref().unwrap().still();
+        }
+        if self.titled.is_none_or(|t| t.elapsed() >= RETITLE) {
+            self.title();
         }
         if self.line.step(dt) {
             self.draw_foot();
@@ -566,20 +573,6 @@ impl F {
             self.shape();
         }
         more
-    }
-
-    /// 在刚画好的画面上写带子的速率。引擎每帧整张重画，不用自己擦。
-    fn write(&mut self, dt: f64) {
-        let k = self.k().max(0.85);
-        let (Some(texts), Some(h), Some(img)) = (&self.texts, &self.hole, &mut self.scene) else { return };
-        let t = Instant::now();
-        let bands = h.bands();
-        self.tags.step(texts, &bands, |id| self.flow.get(&id).and_then(|f| f.1), dt, k, self.scale);
-        let now = self.tags.draw(img, self.scale);
-        let old = std::mem::replace(&mut self.tagged, now);
-        [old, now].into_iter().flatten().for_each(|r| self.queue(r));
-        let ms = t.elapsed().as_secs_f64() * 1e3;
-        self.stats.tags = (self.stats.tags.0 + ms, self.stats.tags.1.max(ms));
     }
 
     /// 只有画着东西的地方接鼠标：每行格子取最左到最右有内容的一段
@@ -639,7 +632,7 @@ impl F {
         }
         self.arm();
     }
-    /// 屏幕刷新的整数分之一，不超过 60 帧；分得太稀（75 Hz）就按 60 帧
+    /// 屏幕刷新的整数分之一，不超过 30 帧：转得慢，再高看不出差别，白费电
     fn pace(&self) -> Duration {
         // SAFETY: 主线程，窗口已经显示。
         let mhz = unsafe {
@@ -659,10 +652,41 @@ fn amount(v: view::Val) -> String {
     crate::trf!("{} · {} token", "{} · {} tokens", view::usd(v.usd), view::tok(v.tok as f64))
 }
 
+/// 今天的合计涨得多快：最近一分钟涨了多少，除以时间。和合计是同一个口径，输入、输出、缓存都算
+#[derive(Default)]
+struct Meter(VecDeque<(f64, u64)>);
+impl Meter {
+    const SPAN: f64 = 60.0;
+    /// 看了不到这么久就先不报
+    const LEAST: f64 = 10.0;
+    fn add(&mut self, now: f64, tok: u64) {
+        if self.0.back().is_some_and(|b| tok < b.1) {
+            self.0.clear(); // 过了零点，合计从头数
+        }
+        self.0.push_back((now, tok));
+        // 留一个刚好早于一分钟前的当起点
+        while self.0.get(1).is_some_and(|b| b.0 <= now - Self::SPAN) {
+            self.0.pop_front();
+        }
+    }
+    fn rate(&self, now: f64) -> Option<f64> {
+        let (a, b) = (self.0.front()?, self.0.back()?);
+        (now - a.0 >= Self::LEAST && b.1 > a.1).then(|| (b.1 - a.1) as f64 / (now - a.0))
+    }
+}
+
+/// 底下一行：今天的合计，有会话在跑时加上总速率
+fn headline(v: view::Val, speed: Option<f64>) -> String {
+    let all = amount(v);
+    match speed {
+        Some(n) if n >= 1.0 => format!("{all} · {} t/s", view::tok(n)),
+        _ => all,
+    }
+}
+
 fn period(hz: f64) -> f64 {
     let hz = if hz < 20.0 { 60.0 } else { hz };
-    let n = (hz / 61.0).ceil().max(1.0);
-    if hz / n < 45.0 && n > 1.0 { 1.0 / 60.0 } else { n / hz * 0.98 }
+    (hz / 31.0).ceil() / hz * 0.98
 }
 
 /// 每行格子里有内容的一段：[行, 从, 到)，单位是格子。零星几个亮点不算。
@@ -988,8 +1012,6 @@ fn build() {
         m.gen += 1;
         (m.hole, m.scene, m.foot, m.tip) = (None, None, None, None);
         m.spans.clear();
-        m.tags.clear();
-        m.tagged = None;
         m.hover = Hover::No;
         if m.tip_win != 0 {
             // SAFETY: 主线程。
@@ -1022,7 +1044,9 @@ unsafe extern "C" fn on_hole(_: P) -> c_int {
             m.flow.iter().for_each(|(id, v)| hole.set_rate(*id, v.0));
         }
         m.hole = Some(hole);
-        m.scene = Some(Layer::new(w, h, m.scale, false));
+        // SAFETY: 主线程，窗口还在。
+        let win = unsafe { gtk_widget_get_window(m.win as P) };
+        m.scene = Some(if win.is_null() { Layer::new(w, h, m.scale, false) } else { Layer::shared(win, w, h, m.scale) });
         m.stats.woke("引擎就绪");
         m.go();
     });
@@ -1383,9 +1407,14 @@ pub fn run(stats: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// 存着的位置。旧版的窗口不是这个大小，挪一下让黑洞留在原地
+/// 存着的位置。旧版的窗口不是这个大小，挪一下让黑洞留在原地；大小看第五个数，0.3.0 及以前没有写
 fn moved_from(old: &[c_int], k: f64) -> (c_int, c_int) {
-    let (dx, dy) = if old.len() < 5 { ((OLD.0 - W) / 2.0 * k, (OLD.1 - H) / 2.0 * k) } else { (0.0, 0.0) };
+    let (w, h) = match old.get(4) {
+        None => (560.0, 380.0),
+        Some(760) => (760.0, 330.0),
+        _ => (W, H),
+    };
+    let (dx, dy) = ((w - W) / 2.0 * k, (h - H) / 2.0 * k);
     (old[0] + dx.round() as c_int, old[1] + dy.round() as c_int)
 }
 
@@ -1395,14 +1424,41 @@ mod tests {
 
     #[test]
     fn old_places_keep_the_hole_where_it_was() {
-        assert_eq!(moved_from(&[1000, 40, 1, 0], 1.0), (900, 65));
-        assert_eq!(moved_from(&[1000, 40, 2, 0], 1.35), (865, 74));
-        assert_eq!(moved_from(&[1000, 40, 1, 0, 760], 1.0), (1000, 40));
+        assert_eq!(moved_from(&[1000, 40, 1, 0], 1.0), (800, 80));
+        assert_eq!(moved_from(&[1000, 40, 2, 0, 760], 1.35), (865, 60));
+        assert_eq!(moved_from(&[1000, 40, 1, 0, W as c_int], 1.0), (1000, 40));
     }
 
     #[test]
-    fn frames_follow_the_screen_but_never_exceed_sixty() {
-        for (hz, fps) in [(60.0, 60.0), (59.94, 60.0), (120.0, 60.0), (144.0, 48.0), (165.0, 55.0), (240.0, 60.0), (75.0, 60.0), (0.0, 60.0), (30.0, 30.0)] {
+    fn total_speed_sits_next_to_the_price() {
+        let v = view::Val { tok: 0, usd: 2.5 };
+        assert_eq!(headline(v, None), amount(v));
+        assert_eq!(headline(v, Some(640.0)), format!("{} · {} t/s", amount(v), view::tok(640.0)));
+    }
+
+    #[test]
+    fn total_speed_is_what_the_total_gained_in_a_minute() {
+        let mut m = Meter::default();
+        for i in 0..200 {
+            m.add(i as f64, 5_000_000 + i * 1000); // 每秒一千
+            let r = m.rate(i as f64);
+            assert!(if i < 10 { r.is_none() } else { (r.unwrap() - 1000.0).abs() < 1e-6 }, "{i} {r:?}");
+        }
+        assert!(m.0.len() < 65);
+        // 不再涨：一分钟里慢慢落到没有
+        m.add(230.0, 5_199_000);
+        assert!((m.rate(230.0).unwrap() - 500.0).abs() < 20.0);
+        m.add(262.0, 5_199_000);
+        m.add(295.0, 5_199_000);
+        assert_eq!(m.rate(295.0), None);
+        // 过了零点重新数
+        m.add(296.0, 700);
+        assert_eq!((m.0.len(), m.rate(296.0)), (1, None));
+    }
+
+    #[test]
+    fn frames_follow_the_screen_but_never_exceed_thirty() {
+        for (hz, fps) in [(60.0, 30.0), (59.94, 30.0), (120.0, 30.0), (144.0, 28.8), (165.0, 27.5), (240.0, 30.0), (75.0, 25.0), (0.0, 30.0), (30.0, 30.0)] {
             let f = 1.0 / period(hz);
             assert!((f / fps - 1.0).abs() < 0.03, "{hz} Hz → {f}");
         }

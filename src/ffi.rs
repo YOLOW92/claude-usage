@@ -78,6 +78,7 @@ extern "C" {
     pub fn gdk_window_set_cursor(w: P, c: P);
     // cairo
     pub fn cairo_image_surface_create(f: c_int, w: c_int, h: c_int) -> P;
+    pub fn gdk_window_create_similar_image_surface(win: P, f: c_int, w: c_int, h: c_int, scale: c_int) -> P;
     pub fn cairo_surface_write_to_png(s: P, f: *const c_char) -> c_int;
     pub fn cairo_create(s: P) -> P;
     pub fn cairo_destroy(c: P);
